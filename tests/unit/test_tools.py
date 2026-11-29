@@ -497,7 +497,7 @@ def test_fetch_page_refuses_other_schemes_and_cuts_long_pages(monkeypatch):
     assert "only http" in web_fetch.fetch_page(None)["error"]
 
     async def fake(url):
-        return {"title": "Long", "text": "x" * 50}
+        return {"title": "Long", "text": "x" * 50}, None
 
     monkeypatch.setattr(web_fetch, "_fetch", fake)
     page = web_fetch.fetch_page("https://a.org/", max_chars=10)
@@ -508,8 +508,7 @@ def _failing(monkeypatch, failure):
     """fetch_page over a fake crawler that fails with `failure`."""
 
     async def fake(url):
-        web_fetch.crawler.LAST_FETCH_ERROR = dict(failure)
-        return None
+        return None, dict(failure)
 
     monkeypatch.setattr(web_fetch, "_fetch", fake)
 
@@ -588,7 +587,8 @@ def test_a_call_cut_off_at_the_token_limit_is_told_so(monkeypatch):
     messages = loop.run_round(None, calls, "", events.append, cut_off=24576)
     error = json.loads(messages[-1]["content"])["error"]
     assert "cut off" in error and "24,576 tokens" in error and "in parts" in error
-    assert events[-1]["repaired_from"].startswith('{"language"')
+    assert events[-1]["unparsed"].startswith('{"language"')
+    assert "repaired" not in events[-1] and "repaired_from" not in events[-1]
 
     messages = loop.run_round(None, calls, "", events.append)
     assert json.loads(messages[-1]["content"])["error"] == (

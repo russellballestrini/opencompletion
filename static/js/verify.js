@@ -21,12 +21,14 @@ const VERIFY_SCHEMA = 'opencompletion-transcript/1';
 const VERIFY_HASH_KEY = ',"hash":"';
 const VERIFY_TAIL_LEN = VERIFY_HASH_KEY.length + 64 + 2; // ,"hash":"<64 hex>"}
 const VERIFY_HEX64 = /^[0-9a-f]{64}$/;
+const VERIFY_CONTENT_TYPES = new Set(['user', 'assistant', 'edit', 'restore', 'fork']);
 
 // Why a message did not verify: chain.verify_message's own words.
 const VERIFY_WHY = {
     verified: 'verified',
     unchained: 'not chained',
     line: 'the event line does not hash to its event',
+    eventType: 'the event line does not record message words',
     other: 'the event line is about another message',
     words: 'the words do not match the digest the chain recorded',
     leaf: 'the proof is for another event',
@@ -124,25 +126,42 @@ async function proofRoot(leaf, siblings) {
 async function verifyMessage(content, block, root) {
     const no = (why) => ({ok: false, why});
     if (!block) return no(VERIFY_WHY.unchained);
+    if (typeof block !== 'object' || Array.isArray(block)) return no(VERIFY_WHY.malformed);
     try {
         if (typeof block.line !== 'string' || typeof block.event !== 'string') return no(VERIFY_WHY.malformed);
         const split = splitChainedLine(utf8(block.line));
         if (split === null || split[1] !== block.event) return no(VERIFY_WHY.line);
         if (toHex(await sha256Bytes(split[0])) !== block.event) return no(VERIFY_WHY.line);
         const body = JSON.parse(new TextDecoder().decode(split[0]));
+        if (!body || typeof body !== 'object' || Array.isArray(body)) return no(VERIFY_WHY.malformed);
+        if (!VERIFY_CONTENT_TYPES.has(body.type)) return no(VERIFY_WHY.eventType);
         let recorded = null;
         if (body.type === 'fork') { // a fork's event records every copy
-            const copy = (body.copied || []).find((c) => c.messageId === block.messageId);
-            recorded = copy && copy.contentSha256 !== undefined ? copy.contentSha256 : null;
-        } else if (body.messageId === block.messageId && body.messageId !== undefined) {
-            recorded = body.contentSha256 === undefined ? null : body.contentSha256;
+            if (!Number.isInteger(block.messageId) || !Array.isArray(body.copied)) {
+                return no(VERIFY_WHY.other);
+            }
+            const copy = body.copied.find(
+                (c) => c && typeof c === 'object' && Number.isInteger(c.messageId) && c.messageId === block.messageId
+            );
+            if (!copy) return no(VERIFY_WHY.other);
+            recorded = copy.contentSha256;
         } else {
-            return no(VERIFY_WHY.other);
+            if (!Number.isInteger(body.messageId) || !Number.isInteger(block.messageId) || body.messageId !== block.messageId) {
+                return no(VERIFY_WHY.other);
+            }
+            recorded = body.contentSha256;
         }
-        const claimed = block.contentSha256 === undefined ? null : block.contentSha256;
-        if (recorded !== claimed || (await sha256Text(content)) !== recorded) return no(VERIFY_WHY.words);
+        if (
+            typeof recorded !== 'string' ||
+            !VERIFY_HEX64.test(recorded) ||
+            recorded !== block.contentSha256 ||
+            typeof content !== 'string' ||
+            (await sha256Text(content)) !== recorded
+        ) {
+            return no(VERIFY_WHY.words);
+        }
         const proof = block.proof;
-        if (!proof || !Array.isArray(proof.siblings)) return no(VERIFY_WHY.malformed);
+        if (!proof || typeof proof !== 'object' || !Array.isArray(proof.siblings)) return no(VERIFY_WHY.malformed);
         const leaf = fromHex(proof.leaf);
         if (toHex(leaf) !== toHex(await hashLeaf(fromHex(block.event)))) return no(VERIFY_WHY.leaf);
         const proofsRoot = toHex(fromHex(proof.root));
@@ -203,8 +222,16 @@ async function verifyTranscript(doc) {
             why = 'the transcript names no root to check against';
         } else {
             const checked = await verifyMessage(entry.content, entry.chain, root);
-            state = checked.ok ? 'verified' : 'failed';
-            why = checked.why;
+            if (!checked.ok) {
+                state = 'failed';
+                why = checked.why;
+            } else if (!Number.isInteger(entry.id) || entry.id !== entry.chain.messageId) {
+                state = 'failed';
+                why = VERIFY_WHY.other;
+            } else {
+                state = 'verified';
+                why = checked.why;
+            }
         }
         results.push({
             id: entry.id,

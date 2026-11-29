@@ -19,6 +19,7 @@ import base64
 import os
 import re
 from collections import OrderedDict
+from urllib.parse import urlsplit
 
 from flask import Flask, render_template, request, jsonify
 from flask_socketio import SocketIO, emit, join_room, leave_room
@@ -112,12 +113,15 @@ from tools import sandbox as tool_sandbox
 tools.register(socketio)
 tool_sandbox.init_app(app)
 
-# Global dictionary to keep track of cancellation requests
+# Global dictionary to keep track of cancellation requests (live reply IDs only)
 cancellation_requests = {}
 # Our Stop button: rooms whose streaming replies should end now, & how
 # many replies each room has streaming (stoppable_reply keeps both).
 stop_requests = set()
 streaming_replies = {}
+# (room_name, model_name) -> count of replies spawned and not yet finished:
+# prevents duplicate concurrent replies before live_replies is populated.
+_inflight_replies = {}
 # Each reply streaming now, by its message id (ReplyStream): a client that
 # joins mid-reply is handed its words so far from here, not from our last save.
 live_replies = {}
@@ -144,6 +148,41 @@ app.config["SESSION_COOKIE_SECURE"] = auth.cookie_secure()
 # limit (OPENCOMPLETION_UPLOAD_MAX_MB), & nothing else we take comes near it.
 app.config["MAX_CONTENT_LENGTH"] = max(32 * 1024 * 1024, 2 * max_upload_bytes())
 from activity_utils import create_completion_skip_thinking, notice_id, strip_reasoning
+
+
+@app.before_request
+def reject_cross_site_mutations():
+    """Reject cross-site state-changing HTTP requests via Fetch metadata &
+    Origin checks; the sandbox OpenAI proxy authenticates via bearer token."""
+    if request.method not in ("POST", "PUT", "PATCH", "DELETE"):
+        return None
+    if request.path.startswith("/api/sandbox/v1/"):
+        return None
+    sec_fetch_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if sec_fetch_site == "cross-site":
+        return jsonify({"error": "Cross-site request rejected"}), 403
+    origin = (request.headers.get("Origin") or "").strip()
+    if origin:
+        if origin.lower() == "null":
+            return jsonify({"error": "Cross-site request rejected"}), 403
+        parsed = urlsplit(origin)
+        allowed_hosts = {request.host.lower()}
+        pub = tools.policy.public_url()
+        if pub:
+            pub_host = urlsplit(pub).netloc.lower()
+            if pub_host:
+                allowed_hosts.add(pub_host)
+        if not parsed.netloc or parsed.netloc.lower() not in allowed_hosts:
+            return jsonify({"error": "Cross-site request rejected"}), 403
+    return None
+
+
+@app.after_request
+def set_security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    return response
+
 
 # Build a list of endpoints dynamically.
 ENDPOINTS = []
@@ -182,6 +221,13 @@ MODEL_ENDPOINTS = {}
 # reference still knows which model to look for elsewhere.
 _endpoint_models = {}
 SYSTEM_USERS = []
+
+
+def is_system_user(name):
+    """True for system messages, listed OpenAI models, and Bedrock models."""
+    return bool(name) and (
+        name in SYSTEM_USERS or name == "system" or bedrock.allowed(name)
+    )
 
 
 def get_client_for_endpoint(endpoint, api_key):
@@ -246,7 +292,13 @@ def healthy_endpoint_for_model(model_name):
 FAILOVER_ERRORS = (openai.APIConnectionError, openai.InternalServerError)
 
 
-def open_with_failover(openai_client, model_name, open_stream):
+def _cached_unhealthy(base_url):
+    """True when base_url is already cached as down within ENDPOINT_HEALTH_TTL."""
+    healthy, checked_at = _endpoint_health.get(base_url, (None, 0.0))
+    return healthy is False and time.time() - checked_at < ENDPOINT_HEALTH_TTL
+
+
+def open_with_failover(openai_client, model_name, open_stream, on_client=None):
     """open_stream(client) starts a completion; if opening the stream fails
     (no connection, a timeout, a 5xx), mark that endpoint down & try the next
     one serving this same model. Only opening is retried here: a stream
@@ -259,10 +311,18 @@ def open_with_failover(openai_client, model_name, open_stream):
         (client, url) for client, url in endpoints if not _same_url(url, given)
     ]
     for i, (client, base_url) in enumerate(attempts):
-        if i and not endpoint_is_healthy(client, base_url):
+        if i == 0:
+            if _cached_unhealthy(base_url) and any(
+                endpoint_is_healthy(c, url) for c, url in attempts[1:]
+            ):
+                continue
+        elif not endpoint_is_healthy(client, base_url):
             continue
         try:
-            return open_stream(client)
+            result = open_stream(client)
+            if on_client is not None:
+                on_client(client)
+            return result
         except FAILOVER_ERRORS as e:
             mark_endpoint_down(base_url)
             rest = attempts[i + 1 :]
@@ -309,6 +369,7 @@ RED_SQUARE = "data:image/png;base64," + base64.b64encode(_red_square_png()).deco
 # listing we read says so either.
 SEES_IMAGES = {}
 SEES_IMAGES_RETRY_S = 600
+_sees_images_inflight = {}
 
 
 def sees_images(model_name):
@@ -326,9 +387,17 @@ def sees_images(model_name):
         known[0] or known[1] == 0 or time.time() - known[1] < SEES_IMAGES_RETRY_S
     ):
         return known[0]
+    pending = _sees_images_inflight.get(model_name)
+    if pending is not None:
+        return pending.get()
     client, resolved = get_openai_client_and_model(model_name)
     if client is None or resolved != model_name:
         return False
+    from gevent.event import AsyncResult
+
+    waiter = AsyncResult()
+    _sees_images_inflight[model_name] = waiter
+    sees = False
     try:
         response = create_completion_skip_thinking(
             client,
@@ -351,14 +420,23 @@ def sees_images(model_name):
         said = strip_reasoning(response.choices[0].message.content or "")
         sees = "red" in said.lower()
         SEES_IMAGES[model_name] = (sees, 0)  # its answer: never asked again
+        print(f"[INFO] {model_name} {'reads' if sees else 'does not read'} images")
     except openai.BadRequestError:
         sees = False  # it refused an image part: its answer too
         SEES_IMAGES[model_name] = (False, 0)
+        print(f"[INFO] {model_name} does not read images")
     except Exception as e:  # noqa: BLE001 - asked again later
         print(f"[WARN] {model_name}: could not ask whether it reads images: {e}")
-        SEES_IMAGES[model_name] = (False, time.time())
-        return False
-    print(f"[INFO] {model_name} {'reads' if sees else 'does not read'} images")
+        existing = SEES_IMAGES.get(model_name)
+        if existing and existing[1] == 0:
+            sees = existing[0]
+        else:
+            SEES_IMAGES[model_name] = (False, time.time())
+            sees = False
+    finally:
+        if _sees_images_inflight.get(model_name) is waiter:
+            del _sees_images_inflight[model_name]
+        waiter.set(sees)
     return sees
 
 
@@ -372,6 +450,7 @@ CONTEXT_WINDOWS = {}
 # refresh is running: /models answers from the map it has (get_models).
 _model_map_refreshed_at = 0.0
 _model_map_refresh = None
+_model_map_building = None
 
 
 def initialize_model_map():
@@ -416,7 +495,7 @@ def initialize_model_map():
     # Grow SYSTEM_USERS in place (activity.py holds a reference to this
     # list) and never remove names: messages from a model that left the
     # rotation must keep their assistant role in rebuilt chat history.
-    for name in list(MODEL_CLIENT_MAP.keys()) + ["system"]:
+    for name in list(MODEL_CLIENT_MAP.keys()) + bedrock.models() + ["system"]:
         if name not in SYSTEM_USERS:
             SYSTEM_USERS.append(name)
     print(loaded_models_line(MODEL_CLIENT_MAP))
@@ -438,6 +517,10 @@ def loaded_models_line(ids, show=5):
 # one endpoint that never answers can't stall a migration.
 if not MODEL_CLIENT_MAP and os.environ.get("OPENCOMPLETION_SKIP_MODEL_MAP") != "1":
     initialize_model_map()
+else:
+    for name in bedrock.models() + ["system"]:
+        if name not in SYSTEM_USERS:
+            SYSTEM_USERS.append(name)
 
 
 # 4) Lookup function: get an OpenAI client for a given model name
@@ -605,7 +688,9 @@ def save_fetched_image_as_message(
         db.session.rollback()
 
 
-def build_message_content(msg, is_vision: bool, room_id: int = None) -> dict | str:
+def build_message_content(
+    msg, is_vision: bool, room_id: int = None, fetch_external: bool = True
+) -> dict | str:
     """Build message content, handling images for vision models.
 
     For vision models with images, returns multimodal content array.
@@ -642,6 +727,9 @@ def build_message_content(msg, is_vision: bool, room_id: int = None) -> dict | s
             if saved_data_url:
                 print(f"[Vision] Using saved base64 for {external_url[:50]}...")
                 return [{"type": "image_url", "image_url": {"url": saved_data_url}}]
+
+        if not fetch_external:
+            return msg.content
 
         # Not saved yet - fetch and save
         print(f"[Vision] Fetching external image: {external_url[:80]}...")
@@ -771,9 +859,9 @@ def generate_og_description(room, max_chars: int = 500) -> str:
 def _resolve_model_num(model_num, check_health=True):
     """Resolve MODEL_<num> env config to (client, model_name), or None."""
     endpoint = os.environ.get(f"MODEL_ENDPOINT_{model_num}")
-    api_key = os.environ.get(f"MODEL_API_KEY_{model_num}")
-    if not endpoint or not api_key:
+    if not endpoint:
         return None
+    api_key = os.environ.get(f"MODEL_API_KEY_{model_num}") or "not-needed"
     client = get_client_for_endpoint(endpoint, api_key)
     if check_health and not endpoint_is_healthy(client, endpoint):
         return None
@@ -783,6 +871,10 @@ def _resolve_model_num(model_num, check_health=True):
     explicit_model = os.environ.get(f"MODEL_NAME_{model_num}")
     if explicit_model:
         return client, explicit_model
+
+    listed = _endpoint_models.get(endpoint) or []
+    if listed:
+        return client, listed[0]
 
     for model_id, (registered_client, base_url) in MODEL_CLIENT_MAP.items():
         if base_url == endpoint:
@@ -901,18 +993,17 @@ HELP_MESSAGE = """
 """
 
 
-def get_room(room_name):
+def get_room(room_name, create=True):
     """Utility function to get room from room name."""
     room = Room.query.filter_by(name=room_name).first()
-    if room:
+    if room or not create:
         return room
-    else:
-        # Create a new room since it doesn't exist
-        new_room = Room()
-        new_room.name = room_name
-        db.session.add(new_room)
-        db.session.commit()
-        return new_room
+    # Create a new room since it doesn't exist
+    new_room = Room()
+    new_room.name = room_name
+    db.session.add(new_room)
+    db.session.commit()
+    return new_room
 
 
 # Initialize activity module after socketio and db are configured
@@ -937,6 +1028,7 @@ from throttle import Throttle, over_limit, too_many  # noqa: E402
 from routes.rooms import (  # noqa: E402,F401
     ROOM_THROTTLE,
     emit_room_list_update,
+    may_retitle,
     room_access_denied,
     search_messages,
     valid_room_name,
@@ -946,6 +1038,7 @@ routes.register(
     app,
     get_openai_client_and_model=get_openai_client_and_model,
     system_users=SYSTEM_USERS,
+    stop_requests=stop_requests,
     retitle_room=lambda room: retitle_room(room),
     set_room_title=lambda room, title: set_room_title(room, title),
     trail_as_of_now=lambda saved, room_name, resuming=False: trail_as_of_now(
@@ -1006,8 +1099,21 @@ def get_models():
     recovered without a restart: a page never waits on a dead endpoint's
     timeout for its picker (1.5 s with two down, 2026-11-10). Only a map
     never built (OPENCOMPLETION_SKIP_MODEL_MAP) is built while we wait."""
+    global _model_map_building
     if not _model_map_refreshed_at:
-        refresh_model_map()
+        if _model_map_refresh is not None and not _model_map_refresh.ready():
+            _model_map_refresh.join()
+        elif _model_map_building is not None:
+            _model_map_building.wait()
+        else:
+            from gevent.event import Event
+
+            _model_map_building = Event()
+            try:
+                refresh_model_map()
+            finally:
+                _model_map_building.set()
+                _model_map_building = None
     else:
         refresh_stale_model_map()
     return jsonify({"models": list(MODEL_CLIENT_MAP.keys())})
@@ -1163,17 +1269,25 @@ def resolve_username(claimed):
     """The name a socket event may post under.
 
     A signed-in person always posts as their own display name, whatever the
-    client sent. A guest picks any name except a registered display name,
-    `system` or a model's name (those mark messages as system/assistant turns
-    in model prompts); a clash gets " (guest)" appended so it stays visible.
-    Commas are dropped because rooms store their user lists as CSV.
+    client sent (defensively guarded if it collides with `system` or a model
+    id). A guest picks any name except a registered display name, `system` or
+    a model's name (those mark messages as system/assistant turns in model
+    prompts); a clash gets " (guest)" appended so it stays visible. Commas are
+    dropped because rooms store their user lists as CSV.
     """
+    reserved = (
+        {n.lower() for n in SYSTEM_USERS}
+        | {n.lower() for n in bedrock.models()}
+        | {"system"}
+    )
     user = auth.get_current_user()
     if user:
-        return user.display_name
+        display = str(user.display_name or "").replace(",", " ").strip()[:50] or "user"
+        if display.lower() in reserved:
+            return f"{display} (user)"
+        return display
     name = str(claimed or "").replace(",", " ").strip()[:50] or "guest"
     lowered = name.lower()
-    reserved = {n.lower() for n in SYSTEM_USERS} | {"system"}
     taken = User.query.filter(db.func.lower(User.display_name) == lowered).first()
     if lowered in reserved or taken:
         return f"{name} (guest)"
@@ -1187,9 +1301,12 @@ def resume_interrupted_replies():
     reply reattaches to the run, shows it live again (Stop included) &
     carries on when it ends (fox, 2026-10-31). Returns how many."""
     with app.app_context():
-        # A deleted reply is gone: nobody watches it, so it is not resumed.
+        # A deleted or superseded reply is gone: nobody watches it, so it is
+        # not resumed.
         waiting = Message.query.filter(
-            Message.resume_state.isnot(None), Message.deleted_at.is_(None)
+            Message.resume_state.isnot(None),
+            Message.deleted_at.is_(None),
+            Message.superseded_by_id.is_(None),
         ).all()
         jobs = []
         for message in waiting:
@@ -1236,9 +1353,24 @@ def trail_as_of_now(saved, room_name, resuming=False):
     return trail
 
 
+def _int_id(value):
+    """Parse a positive integer message id, rejecting booleans and non-numeric types."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.isdigit():
+        return int(value)
+    return None
+
+
 @socketio.on("join")
 def on_join(data):
-    room_name = data["room_name"]
+    if not isinstance(data, dict):
+        return
+    room_name = data.get("room_name")
+    if not isinstance(room_name, str) or not room_name:
+        return
     user = auth.get_current_user()
     existing = Room.query.filter_by(name=room_name).first()
     if existing is None and not valid_room_name(room_name):
@@ -1265,11 +1397,36 @@ def on_join(data):
     # Tell this client the name it really posts under (see resolve_username).
     emit("your_username", {"username": username}, room=request.sid)
 
-    # Store session data in the database
-    user_session = UserSession(
-        session_id=request.sid, username=username, room_name=room_name, room_id=room.id
-    )
-    db.session.add(user_session)
+    # Upsert session data in the database (leave old room cleanly if switching)
+    prev_session = UserSession.query.filter_by(session_id=request.sid).first()
+    if prev_session is not None:
+        old_room_name = prev_session.room_name
+        old_username = prev_session.username
+        if old_room_name != room_name:
+            old_room = Room.query.filter_by(name=old_room_name).first()
+            if old_room is not None:
+                old_room.remove_user(old_username)
+                emit(
+                    "active_users",
+                    {
+                        "active_users": old_room.get_active_users(),
+                        "inactive_users": old_room.get_inactive_users(),
+                    },
+                    room=old_room.name,
+                    include_self=False,
+                )
+            leave_room(old_room_name)
+        prev_session.username = username
+        prev_session.room_name = room_name
+        prev_session.room_id = room.id
+    else:
+        user_session = UserSession(
+            session_id=request.sid,
+            username=username,
+            room_name=room_name,
+            room_id=room.id,
+        )
+        db.session.add(user_session)
     db.session.commit()
 
     # Emit the active and inactive users list to the new joiner
@@ -1306,8 +1463,8 @@ def on_join(data):
     if room.title:
         socketio.emit("update_room_title", {"title": room.title}, room=request.sid)
 
-    # Fetch previous messages from the database
-    previous_messages = Message.visible(room.id).all()
+    # Fetch previous messages from the database in chronological order
+    previous_messages = Message.visible(room.id).order_by(Message.id).all()
 
     # Send the history of messages only to the newly connected client.
     for message in previous_messages:
@@ -1330,7 +1487,11 @@ def on_join(data):
     # A room whose replies came before titling (or whose title call failed)
     # still shows its slug in every sidebar: title it in the background,
     # never holding up this join.
-    if room.title is None and len(previous_messages) >= TITLE_MIN_MESSAGES:
+    if (
+        room.title is None
+        and len(previous_messages) >= TITLE_MIN_MESSAGES
+        and _should_auto_title(room.name)
+    ):
         gevent.spawn(title_untitled_room, room.name)
 
     # commit session & active user list to database.
@@ -1357,7 +1518,7 @@ def history_entry(message, room_name):
         "username": message.username,
         "content": message.content,
         # A model's reply can be forked from (static/js/chat/5-messages.js).
-        "from_model": message.username in SYSTEM_USERS and message.username != "system",
+        "from_model": is_system_user(message.username) and message.username != "system",
         # Edited & resent: its pager shows what it replaced.
         "versions": message.version_count(),
         "created_at": message.created_at,
@@ -1446,9 +1607,10 @@ def next_reply_size(room):
     rebuilt) in tokens, against the model's window, when that is known. The room's own total is no measure of fullness: a
     reply reads only its latest messages, faded to fit (fox, 2026-11-07: a
     102-message room read as full at ~55k of 64k while a reply sent 17.8k)."""
+    model_names = list(set(SYSTEM_USERS) | set(bedrock.models()))
     last = (
         Message.visible(room.id)
-        .filter(Message.username.in_(SYSTEM_USERS))
+        .filter(Message.username.in_(model_names))
         .order_by(Message.id.desc())
         .first()
     )
@@ -1459,8 +1621,14 @@ def next_reply_size(room):
     if not learned:
         return {}
     window, per_token = learned
-    _, history = reply_history(room.name, model)
-    budget = window - answer_room() - CONTEXT_MARGIN if answer_room() else window
+    room_id, history = reply_history(
+        room.name, model, bare=bare_model(model), probe=False, fetch_external=False
+    )
+    if room_id is None:
+        return {}
+    budget = _fade_budget(window)
+    if budget is None:
+        budget = window
     history, _ = fade.fit(history, None, budget, per_token)
     return {"next": fade.tokens(history, None, per_token), "window": window}
 
@@ -1476,25 +1644,26 @@ def on_disconnect():
         room_name = user_session.room_name
         username = user_session.username
         room = Room.query.filter_by(name=room_name).first()
-        room.remove_user(username)
         leave_room(room_name)
-        # Broadcast to all clients in the room that a user has left the room.
-        # Emit the active and inactive users list to everyone in the room
-        emit(
-            "active_users",
-            {
-                "active_users": room.get_active_users(),
-                "inactive_users": room.get_inactive_users(),
-            },
-            room=room.name,
-            include_self=False,
-        )
-        emit(
-            "presence",
-            {"username": username, "action": "left"},
-            room=room.name,
-            include_self=False,
-        )
+        if room is not None:
+            room.remove_user(username)
+            # Broadcast to all clients in the room that a user has left the room.
+            # Emit the active and inactive users list to everyone in the room
+            emit(
+                "active_users",
+                {
+                    "active_users": room.get_active_users(),
+                    "inactive_users": room.get_inactive_users(),
+                },
+                room=room.name,
+                include_self=False,
+            )
+            emit(
+                "presence",
+                {"username": username, "action": "left"},
+                room=room.name,
+                include_self=False,
+            )
         # Remove session data from the database
         db.session.delete(user_session)
         db.session.commit()
@@ -1512,6 +1681,26 @@ ACTIVITY_THROTTLE = Throttle("OPENCOMPLETION_ACTIVITY_LIMIT", default=(300, 600)
 
 # Commands that ask a model whatever model is picked.
 MODEL_COMMANDS = ("/title new", "/activity info")
+# Every slash command dispatch_message recognizes, in matching order.
+SLASH_COMMANDS = (
+    "/help",
+    "/activity cancel",
+    "/activity info",
+    "/activity metadata",
+    "/activity",
+    "/title new",
+    "/cancel",
+)
+
+
+def _first_slash_command(message):
+    """The first slash command line dispatch_message would act on: (prefix, line),
+    or (None, None) when no line starts with a known command."""
+    for line in str(message or "").splitlines():
+        for cmd in SLASH_COMMANDS:
+            if line.startswith(cmd):
+                return cmd, line
+    return None, None
 
 
 def in_an_activity(room):
@@ -1523,7 +1712,7 @@ def spends_a_model_call(room, models):
     model is picked to answer it. People talking to people (model "None")
     are never limited, & an answer to a room's running activity counts
     against ACTIVITY_THROTTLE instead (handle_message)."""
-    if in_an_activity(room):
+    if room is not None and in_an_activity(room):
         return False
     return any(model not in (None, "None") for model in models)
 
@@ -1552,40 +1741,81 @@ def new_room_refused():
     return refused_over(ROOM_THROTTLE, "new rooms")
 
 
+def message_limit_error(room, message, models, is_aside=False):
+    """Count `message` (and its distinct non-None `models`) against the
+    throttle it spends from. Returns an error string when refused, else None."""
+    cmd, _ = _first_slash_command(message)
+    if is_aside or cmd in MODEL_COMMANDS:
+        over = over_limit(MESSAGE_THROTTLE, "messages to models")
+        return over[0] if over else None
+    if cmd is not None:
+        return None
+    if room is not None and in_an_activity(room):
+        over = over_limit(ACTIVITY_THROTTLE, "activity answers")
+        return over[0] if over else None
+    asked = list(dict.fromkeys(m for m in models if m not in (None, "None")))
+    for _ in asked:
+        over = over_limit(MESSAGE_THROTTLE, "messages to models")
+        if over:
+            return over[0]
+    return None
+
+
 def over_a_message_limit(room, message, model, is_aside):
     """Count this message against the limit it spends from; True when it
     is refused (its sender was told). A slash command in an activity's
     room is a command, never an answer."""
-    command = message.startswith("/")
-    if is_aside or message.startswith(MODEL_COMMANDS):
-        return message_refused()
-    if in_an_activity(room) and not command:
-        return refused_over(ACTIVITY_THROTTLE, "activity answers", a_message=True)
-    return spends_a_model_call(room, [model]) and message_refused()
+    err = message_limit_error(room, message, [model], is_aside=is_aside)
+    if not err:
+        return False
+    emit(
+        "chat_message",
+        {"id": notice_id(), "content": f"_{err}_", "refused": True},
+        room=request.sid,
+    )
+    return True
 
 
 @socketio.on("chat_message")
 def handle_message(data):
-    room_name = data["room_name"]
+    if not isinstance(data, dict):
+        return
+    room_name = data.get("room_name")
+    raw_message = data.get("message")
+    if (
+        not isinstance(room_name, str)
+        or not room_name
+        or not isinstance(raw_message, str)
+    ):
+        return
+    message = raw_message.strip()
+    if not message:
+        return
+    model = data.get("model", "None")
+    if model is not None and not isinstance(model, str):
+        model = "None"
     existing = Room.query.filter_by(name=room_name).first()
     if existing is None and not valid_room_name(room_name):
         return
     user = auth.get_current_user()
     if room_access_denied(existing, user):
         return
-    if existing is None and new_room_refused():
-        return
-    room = get_room(room_name)
     username = resolve_username(data.get("username"))
-    message = data["message"].strip()
-    model = data.get("model", "None")
     is_aside = bool(re.match(r"/btw(\s|$)", message))
-    if over_a_message_limit(room, message, model, is_aside):
+    if over_a_message_limit(existing, message, model, is_aside):
         return  # neither stored nor dispatched
     if is_aside:
         # An aside is never stored: no reply reads it (aside.py).
-        ask_aside(room.name, username, message, model)
+        ask_aside(room_name, username, message, model)
         return
+    if existing is None and new_room_refused():
+        return
+    room = existing
+    if room is None:
+        room = Room(name=room_name)
+        auth.mark_new_room(room, user)
+        db.session.add(room)
+        db.session.commit()
 
     new_message = Message(
         username=username,
@@ -1631,6 +1861,7 @@ def handle_message(data):
         tool_context=tools.context(request.sid, user, bare=data.get("bare") is True),
         message_id=new_message.id,
         is_owner=auth.may_remove(room, user),
+        can_retitle=may_retitle(room, user),
     )
 
 
@@ -1643,6 +1874,7 @@ def dispatch_message(
     tool_context=None,
     message_id=None,
     is_owner=False,
+    can_retitle=None,
 ):
     """What a posted message sets off: a slash command, the room's running
     activity, or a reply from each of `models` ("None" = people only).
@@ -1653,58 +1885,73 @@ def dispatch_message(
     replying in this room takes the message (`message_id`, stored) into
     that reply instead (steer_running_reply)."""
     room_name = room.name
-    commands = message.splitlines()
-    for command in commands:
-        if command.startswith("/help"):
+    cmd, command = _first_slash_command(message)
+    if cmd == "/help" and command.startswith("/help"):
+        socketio.emit(
+            "chat_message",
+            {"id": notice_id(), "username": "System", "content": HELP_MESSAGE},
+            room=room_name,
+        )
+        return
+    if cmd == "/activity cancel" and command.startswith("/activity cancel"):
+        gevent.spawn(activity.cancel_activity, room_name, username)
+        return
+    if cmd == "/activity info" and command.startswith("/activity info"):
+        gevent.spawn(activity.display_activity_info, room_name, username)
+        return
+    if cmd == "/activity metadata" and command.startswith("/activity metadata"):
+        # A game's hidden state (a vault's code, an enemy fleet): shown
+        # to the whole room, so only its owner may ask.
+        if not is_owner:
             socketio.emit(
                 "chat_message",
-                {"id": notice_id(), "username": "System", "content": HELP_MESSAGE},
+                {
+                    "id": notice_id(),
+                    "username": "System",
+                    "content": "_`/activity metadata` is for this room's owner._",
+                },
                 room=room_name,
             )
             return
-        if command.startswith("/activity cancel"):
-            gevent.spawn(activity.cancel_activity, room_name, username)
+        gevent.spawn(activity.display_activity_metadata, room_name, username)
+        return
+    if cmd == "/activity" and command.startswith("/activity"):
+        activity_path = command[len("/activity") :].strip()
+        if not activity_path:
+            socketio.emit(
+                "chat_message",
+                {
+                    "id": notice_id(),
+                    "username": "System",
+                    "content": "_Usage: `/activity <path>`_",
+                },
+                room=room_name,
+            )
             return
-        if command.startswith("/activity info"):
-            gevent.spawn(activity.display_activity_info, room_name, username)
+        gevent.spawn(activity.start_activity, room_name, activity_path, username)
+        return
+    if cmd == "/title new" and command.startswith("/title new"):
+        allowed = (
+            can_retitle
+            if can_retitle is not None
+            else (room.owner_id is None or is_owner)
+        )
+        if not allowed:
+            socketio.emit(
+                "chat_message",
+                {
+                    "id": notice_id(),
+                    "username": "System",
+                    "content": "_Only this chat's owner can rename it._",
+                },
+                room=room_name,
+            )
             return
-        if command.startswith("/activity metadata"):
-            # A game's hidden state (a vault's code, an enemy fleet): shown
-            # to the whole room, so only its owner may ask.
-            if not is_owner:
-                socketio.emit(
-                    "chat_message",
-                    {
-                        "id": notice_id(),
-                        "username": "System",
-                        "content": "_`/activity metadata` is for this room's owner._",
-                    },
-                    room=room_name,
-                )
-                return
-            gevent.spawn(activity.display_activity_metadata, room_name, username)
-            return
-        if command.startswith("/activity"):
-            activity_path = command[len("/activity") :].strip()
-            if not activity_path:
-                socketio.emit(
-                    "chat_message",
-                    {
-                        "id": notice_id(),
-                        "username": "System",
-                        "content": "_Usage: `/activity <path>`_",
-                    },
-                    room=room_name,
-                )
-                return
-            gevent.spawn(activity.start_activity, room_name, activity_path, username)
-            return
-        if command.startswith("/title new"):
-            gevent.spawn(generate_new_title, room_name, username)
-            return
-        if command.startswith("/cancel"):
-            gevent.spawn(cancel_generation, room_name)
-            return
+        gevent.spawn(generate_new_title, room_name, username)
+        return
+    if cmd == "/cancel" and command.startswith("/cancel"):
+        gevent.spawn(cancel_generation, room_name)
+        return
 
     activity_state = ActivityState.query.filter_by(room_id=room.id).first()
     if activity_state:
@@ -1724,6 +1971,30 @@ def dispatch_message(
             room_name, model, message_id, message, username, tool_context
         ):
             continue
+        if is_image_model(model) and not bedrock.allowed(model):
+            if not endpoints_for_model(model) and get_client_for_model(model) is None:
+                socketio.emit(
+                    "chat_message",
+                    {
+                        "id": notice_id(),
+                        "content": f"_Image model {model} is not configured on this server._",
+                    },
+                    room=room.name,
+                )
+                continue
+            emit(
+                "chat_message",
+                {
+                    "id": notice_id("processing"),
+                    "content": "<span id='processing'>Processing...</span>",
+                },
+                room=room.name,
+            )
+            gevent.spawn(generate_image, room_name, message, username, model)
+            continue
+        key = (room_name, model)
+        if _inflight_replies.get(key, 0) > 0:
+            continue
         emit(
             "chat_message",
             {
@@ -1735,15 +2006,10 @@ def dispatch_message(
         # elif: a Claude model once also fell through to chat_gpt, so two
         # replies streamed for one message.
         if bedrock.allowed(model):
-            gevent.spawn(
-                stoppable_reply, chat_claude, username, room_name, model_name=model
-            )
-        elif is_image_model(model):
-            gevent.spawn(generate_image, room_name, message, username, model)
+            _spawn_reply(chat_claude, username, room_name, model_name=model)
         else:
             # Every other chat model answers through an OpenAI-compatible client
-            gevent.spawn(
-                stoppable_reply,
+            _spawn_reply(
                 chat_gpt,
                 username,
                 room_name,
@@ -1800,7 +2066,8 @@ def aside_now(room_name):
                 reply.shown_trail,
             )
         )
-        said.append(aside.waiting([(e[2], e[1]) for e in reply.steering]))
+        waiting = [(e[2], e[1]) for e in reply.steering if reply.still_said(e[0])]
+        said.append(aside.waiting(waiting))
     return "\n\n".join(part for part in said if part) or None
 
 
@@ -1927,8 +2194,9 @@ def steer_running_reply(room_name, model, message_id, message, username, context
     longer read (its reply was already answering) is answered by one reply
     once it ends (follow_steering). Read mid-reply only when the reply runs
     no tool its sender could not call themselves, so nobody steers another
-    person's sandbox or our network; else it waits for that next reply.
-    The reply that took it, or None: then it gets a reply of its own."""
+    person's sandbox, browser, code-run quota or our network; else it waits
+    for that next reply. The reply that took it, or None: then it gets a
+    reply of its own."""
     if message_id is None or context is None:
         return None
     for reply in list(live_replies.values()):
@@ -1938,6 +2206,21 @@ def steer_running_reply(room_name, model, message_id, message, username, context
         # egress user's on our network, & those are not one tool.
         own = tools.offered(dataclasses.replace(context, model=reply.model_name))
         readable = reply.offered_where.items() <= own.items()
+        if readable and "browser" in reply.offered_where.values():
+            owner_sid = getattr(reply.tool_context, "sid", None)
+            if not owner_sid or context.sid != owner_sid:
+                readable = False
+        if readable and "unsandbox" in reply.offered_where.values():
+            owner_addr = getattr(reply.tool_context, "address", None)
+            owner_sid = getattr(reply.tool_context, "sid", None)
+            owner_email = getattr(reply.tool_context, "email", None)
+            if owner_addr or context.address:
+                if context.address != owner_addr:
+                    readable = False
+            elif owner_email and context.email == owner_email:
+                pass
+            elif not owner_sid or context.sid != owner_sid:
+                readable = False
         if reply.take_steer(message_id, message, username, context, readable):
             return reply
     return None
@@ -1962,6 +2245,9 @@ def follow_steering(reply, enable_thinking):
         pending = [entry for entry in pending if entry[5]]
     if not pending:
         return
+    with app.app_context():
+        if Room.query.filter_by(name=reply.room_name).first() is None:
+            return
     _, _, username, context = pending[-1][:4]
     for waiting in pending:
         reply.emit_steered(waiting[0], "answering")
@@ -1973,15 +2259,25 @@ def follow_steering(reply, enable_thinking):
         },
         room=reply.room_name,
     )
-    gevent.spawn(
-        reply_once_stop_clears if stopped else stoppable_reply,
-        chat_gpt,
-        username,
-        reply.room_name,
-        model_name=reply.model_name,
-        enable_thinking=enable_thinking,
-        tool_context=context,
-    )
+    if stopped:
+        gevent.spawn(
+            reply_once_stop_clears,
+            chat_gpt,
+            username,
+            reply.room_name,
+            model_name=reply.model_name,
+            enable_thinking=enable_thinking,
+            tool_context=context,
+        )
+    else:
+        _spawn_reply(
+            chat_gpt,
+            username,
+            reply.room_name,
+            model_name=reply.model_name,
+            enable_thinking=enable_thinking,
+            tool_context=context,
+        )
 
 
 def reply_once_stop_clears(reply, username, room_name, **kwargs):
@@ -2004,19 +2300,62 @@ def emit_streaming(room_name, to=None):
     )
 
 
-def stoppable_reply(reply, username, room_name, **kwargs):
+def _reserve_reply(room_name, inflight_key=None):
+    streaming_replies[room_name] = streaming_replies.get(room_name, 0) + 1
+    if inflight_key is not None:
+        _inflight_replies[inflight_key] = _inflight_replies.get(inflight_key, 0) + 1
+    emit_streaming(room_name)
+
+
+def _release_reply(room_name, inflight_key=None):
+    if inflight_key is not None:
+        rem = _inflight_replies.get(inflight_key, 0) - 1
+        if rem > 0:
+            _inflight_replies[inflight_key] = rem
+        else:
+            _inflight_replies.pop(inflight_key, None)
+    count = streaming_replies.get(room_name, 0) - 1
+    if count > 0:
+        streaming_replies[room_name] = count
+    else:
+        streaming_replies.pop(room_name, None)
+        stop_requests.discard(room_name)
+    emit_streaming(room_name)
+
+
+def _spawn_reply(reply, username, room_name, **kwargs):
+    """Reserve streaming/in-flight slots synchronously before spawning
+    `stoppable_reply`, eliminating duplicate concurrent replies and zero-count
+    handoff gaps. Releases immediately if gevent.spawn fails or is stubbed."""
+    model_name = kwargs.get("model_name")
+    key = (room_name, model_name) if model_name else None
+    _reserve_reply(room_name, key)
+    try:
+        greenlet = gevent.spawn(
+            stoppable_reply,
+            reply,
+            username,
+            room_name,
+            _reserved=key,
+            **kwargs,
+        )
+    except Exception:
+        _release_reply(room_name, key)
+        raise
+    if greenlet is None:
+        _release_reply(room_name, key)
+    return greenlet
+
+
+def stoppable_reply(reply, username, room_name, _reserved=None, **kwargs):
     """Run a model reply (chat_gpt, chat_claude) counted as streaming in
     its room, so Stop can end it; the count drops however the reply ends."""
-    streaming_replies[room_name] = streaming_replies.get(room_name, 0) + 1
-    emit_streaming(room_name)
+    if _reserved is None:
+        _reserve_reply(room_name)
     try:
         return reply(username, room_name, **kwargs)
     finally:
-        streaming_replies[room_name] -= 1
-        if not streaming_replies[room_name]:
-            del streaming_replies[room_name]
-            stop_requests.discard(room_name)
-        emit_streaming(room_name)
+        _release_reply(room_name, _reserved)
 
 
 @socketio.on("stop_replies")
@@ -2027,7 +2366,11 @@ def on_stop_replies(data):
     stop, so their button stops waiting; otherwise it waits for
     `replies_streaming` to reach 0. A room they may not use answers
     nothing, as before."""
-    room_name = (data or {}).get("room_name")
+    if not isinstance(data, dict):
+        return
+    room_name = data.get("room_name")
+    if not isinstance(room_name, str) or not room_name:
+        return
     room = Room.query.filter_by(name=room_name).first()
     if room is None or room_access_denied(room, auth.get_current_user()):
         return
@@ -2072,8 +2415,13 @@ def acting(room):
 
 @socketio.on("delete_message")
 def handle_delete_message(data):
-    msg_id = data["message_id"]
-    message, room = message_in_room(msg_id, data.get("room_name"))
+    if not isinstance(data, dict):
+        return
+    msg_id = _int_id(data.get("message_id"))
+    room_name = data.get("room_name")
+    if msg_id is None or not isinstance(room_name, str) or not room_name:
+        return
+    message, room = message_in_room(msg_id, room_name)
     if not message:
         return
     if message.superseded_by_id:
@@ -2085,6 +2433,7 @@ def handle_delete_message(data):
     author = message.username
     message.deleted_at = int(time.time())
     message.deleted_by = who["by"]
+    message.resume_state = None
     db.session.commit()
     # username stays the message's author, as every such line has read.
     chain.append(
@@ -2114,11 +2463,18 @@ def handle_restore_message(data):
     when it began, so a message returning changes nothing it holds, &
     Delete is not refused then either (an undo must be no harder to reach
     than what it undoes)."""
-    data = data or {}
-    msg_id = data.get("message_id")
-    if not isinstance(msg_id, int):
+    if not isinstance(data, dict):
         return
-    message, room = message_in_room(msg_id, data.get("room_name"), deleted=True)
+    msg_id = data.get("message_id")
+    room_name = data.get("room_name")
+    if (
+        not isinstance(msg_id, int)
+        or isinstance(msg_id, bool)
+        or not isinstance(room_name, str)
+        or not room_name
+    ):
+        return
+    message, room = message_in_room(msg_id, room_name, deleted=True)
     if not message:
         return
     refusal = None
@@ -2156,40 +2512,54 @@ def handle_restore_message(data):
 
 @socketio.on("update_message")
 def handle_update_message(data):
-    message_id = data["message_id"]
-    new_content = data["content"]
-    message, room = message_in_room(message_id, data.get("room_name"))
-    room_name = room.name if room else None
-    # A row an Edit & resend hid belongs to an earlier version: read only.
-    if message and message.superseded_by_id is not None:
+    if not isinstance(data, dict):
         return
-    if message and isinstance(new_content, str):
-        # Update the message content
-        message.content = new_content
-        message.count_tokens(fresh=True)
-        db.session.add(message)
-        db.session.commit()
-        chain.append(
-            room.id,
-            room_name,
-            "edit",
-            messageId=message.id,
-            username=message.username,
-            contentSha256=chain.sha256_text(new_content),
-            **acting(room),
-        )
+    message_id = _int_id(data.get("message_id"))
+    new_content = data.get("content")
+    room_name = data.get("room_name")
+    if (
+        message_id is None
+        or not isinstance(new_content, str)
+        or not isinstance(room_name, str)
+        or not room_name
+    ):
+        return
+    # Never edit a reply while it is still streaming: finish() would clobber
+    # the edit & desynchronize the hash chain.
+    if message_id in live_replies:
+        return
+    message, room = message_in_room(message_id, room_name)
+    if not message:
+        return
+    # A row an Edit & resend hid belongs to an earlier version: read only.
+    if message.superseded_by_id is not None:
+        return
+    # Update the message content
+    message.content = new_content
+    message.count_tokens(fresh=True)
+    db.session.add(message)
+    db.session.commit()
+    chain.append(
+        room.id,
+        room.name,
+        "edit",
+        messageId=message.id,
+        username=message.username,
+        contentSha256=chain.sha256_text(new_content),
+        **acting(room),
+    )
 
-        # Emit an event to update the message on all clients
-        emit(
-            "message_updated",
-            {
-                "message_id": message_id,
-                "content": new_content,
-                "username": message.username,
-            },
-            room=room_name,
-        )
-        emit_room_stats(room)
+    # Emit an event to update the message on all clients
+    emit(
+        "message_updated",
+        {
+            "message_id": message_id,
+            "content": new_content,
+            "username": message.username,
+        },
+        room=room.name,
+    )
+    emit_room_stats(room)
 
 
 def models_that_answered(message):
@@ -2202,7 +2572,7 @@ def models_that_answered(message):
     )
     models = []
     for reply in later:
-        if reply.username not in SYSTEM_USERS or reply.username == "system":
+        if not is_system_user(reply.username) or reply.username == "system":
             break
         if reply.username not in models:
             models.append(reply.username)
@@ -2216,11 +2586,23 @@ def handle_edit_and_resend(data):
     by the revision, never deleted), the revision is posted in its place &
     the models that answered the old one answer again (else our picker's
     model)."""
-    message, room = message_in_room(data.get("message_id"), data.get("room_name"))
-    content = (data.get("content") or "").strip()
+    if not isinstance(data, dict):
+        return
+    msg_id = _int_id(data.get("message_id"))
+    room_name = data.get("room_name")
+    raw_content = data.get("content")
+    if (
+        msg_id is None
+        or not isinstance(room_name, str)
+        or not room_name
+        or not isinstance(raw_content, str)
+    ):
+        return
+    message, room = message_in_room(msg_id, room_name)
+    content = raw_content.strip()
     if not message or not content or message.superseded_by_id:
         return
-    if message.username in SYSTEM_USERS:
+    if is_system_user(message.username):
         return  # a model's reply is edited in place, never resent
     # Only its author resends a message (it hides everything after it for
     # everyone): the name this socket joined the room under, never a name
@@ -2243,12 +2625,14 @@ def handle_edit_and_resend(data):
         )
         return
 
-    models = models_that_answered(message) or [data.get("model") or "None"]
-    if spends_a_model_call(room, models):
-        over = over_limit(MESSAGE_THROTTLE, "messages to models")
-        if over:
-            emit("edit_resend_refused", {"error": over[0]}, room=request.sid)
-            return
+    picked_model = data.get("model")
+    if not isinstance(picked_model, str) or not picked_model:
+        picked_model = "None"
+    models = models_that_answered(message) or [picked_model]
+    limit_err = message_limit_error(room, content, models, is_aside=False)
+    if limit_err:
+        emit("edit_resend_refused", {"error": limit_err}, room=request.sid)
+        return
     # Deleted messages in the branch are superseded with it, so none can
     # be restored into a conversation that moved on.
     branch = (
@@ -2263,6 +2647,7 @@ def handle_edit_and_resend(data):
     db.session.flush()
     for old in branch:
         old.superseded_by_id = revision.id
+        old.resume_state = None
     room.updated_at = int(time.time())
     db.session.commit()
     chain.append(
@@ -2308,6 +2693,7 @@ def handle_edit_and_resend(data):
         data.get("enable_thinking", True),
         tool_context=tools.context(request.sid, user, bare=data.get("bare") is True),
         is_owner=auth.may_remove(room, user),
+        can_retitle=may_retitle(room, user),
     )
 
 
@@ -2319,7 +2705,13 @@ def handle_get_activity_status(data):
     "no activity": asking must neither create a room nor reveal what
     runs in a private one.
     """
-    room = Room.query.filter_by(name=data.get("room_name")).first()
+    if not isinstance(data, dict):
+        return
+    room_name = data.get("room_name")
+    if not isinstance(room_name, str) or not room_name:
+        emit("activity_status", {"active": False}, room=request.sid)
+        return
+    room = Room.query.filter_by(name=room_name).first()
     if not room or room_access_denied(room, auth.get_current_user()):
         emit("activity_status", {"active": False}, room=request.sid)
         return
@@ -2411,26 +2803,75 @@ def room_from_refusal(kwargs, text):
     return room if room >= MIN_ANSWER_TOKENS else None
 
 
+def _fade_budget(window, max_tokens=None):
+    """Prompt token budget leaving answer_room() (capped at half the window
+    and at max_tokens when given) for the answer, or None when fading is off."""
+    room = answer_room()
+    if not room:
+        return None
+    if max_tokens:
+        room = min(room, max_tokens)
+    # A window smaller than twice our answer room (a 4k model, 8k room)
+    # would fade everything away: keep half of it for the conversation.
+    room = min(room, window // 2)
+    return window - room - CONTEXT_MARGIN
+
+
 def fade_to_fit(kwargs):
     """Fade kwargs' messages so the prompt leaves answer_room() (or its
     max_tokens, if less) for the answer, when the model's context is known.
     Returns the fade's step (0: nothing faded)."""
     learned = CONTEXT_WINDOWS.get(kwargs.get("model"))
-    room = answer_room()
-    if not learned or not room or not kwargs.get("messages"):
+    if not learned or not kwargs.get("messages"):
         return 0
     window, per_token = learned
-    if kwargs.get("max_tokens"):
-        room = min(room, kwargs["max_tokens"])
-    # A window smaller than twice our answer room (a 4k model, 8k room)
-    # would fade everything away: keep half of it for the conversation.
-    room = min(room, window // 2)
-    budget = window - room - CONTEXT_MARGIN
+    budget = _fade_budget(window, kwargs.get("max_tokens"))
+    if budget is None:
+        return 0
     faded, step = fade.fit(kwargs["messages"], kwargs.get("tools"), budget, per_token)
     if step:
         kwargs["messages"] = faded
         print(f"[INFO] {kwargs.get('model')}: conversation faded (step {step}) to fit")
     return step
+
+
+def _strip_tool_turns(messages):
+    """Drop tool guidance, role='tool' messages, and tool_calls from messages,
+    collapsing consecutive plain assistant text turns before retrying without
+    tools."""
+    cleaned = []
+    for m in messages:
+        if not isinstance(m, dict) or tools.is_guidance(m):
+            continue
+        role = m.get("role")
+        if role == "tool":
+            continue
+        if role == "assistant" and m.get("tool_calls"):
+            text = m.get("content") or ""
+            if not isinstance(text, str) or not text.strip():
+                continue
+            if (
+                cleaned
+                and cleaned[-1].get("role") == "assistant"
+                and isinstance(cleaned[-1].get("content"), str)
+            ):
+                cleaned[-1] = dict(cleaned[-1], content=cleaned[-1]["content"] + text)
+            else:
+                cleaned.append({"role": "assistant", "content": text})
+            continue
+        if (
+            role == "assistant"
+            and cleaned
+            and cleaned[-1].get("role") == "assistant"
+            and isinstance(cleaned[-1].get("content"), str)
+            and isinstance(m.get("content"), str)
+        ):
+            cleaned[-1] = dict(
+                cleaned[-1], content=cleaned[-1]["content"] + m["content"]
+            )
+            continue
+        cleaned.append(m)
+    return cleaned
 
 
 def open_completion(client, kwargs, skip_thinking=False, refusals=None, sent=None):
@@ -2475,12 +2916,20 @@ def open_completion(client, kwargs, skip_thinking=False, refusals=None, sent=Non
                 print(f"[WARN] {kwargs.get('model')} refused max_tokens: {e}")
                 kwargs.pop("max_tokens")
                 continue
-            if CONTEXT_LENGTH.search(str(e)) and shrink_history(kwargs):
-                # The prompt alone is past its context: older turns go
-                print(
-                    f"[WARN] {kwargs.get('model')}: prompt past its context, shortened"
-                )
-                continue
+            if CONTEXT_LENGTH.search(str(e)):
+                # Learn the model's context even without max_tokens, then fade
+                # before falling back to dropping whole turns.
+                room_from_refusal(kwargs, str(e))
+                step = fade_to_fit(kwargs)
+                if step:
+                    faded = max(faded, step)
+                    continue
+                if shrink_history(kwargs):
+                    # The prompt alone is past its context: older turns go
+                    print(
+                        f"[WARN] {kwargs.get('model')}: prompt past its context, shortened"
+                    )
+                    continue
             if "tool_choice" in kwargs and "tool" in text:
                 # Can't force a named tool: still offer them all.
                 print(f"[WARN] {kwargs.get('model')} refused tool_choice: {e}")
@@ -2490,9 +2939,7 @@ def open_completion(client, kwargs, skip_thinking=False, refusals=None, sent=Non
                 print(f"[WARN] {kwargs.get('model')} refused tools: {e}")
                 kwargs.pop("tools")
                 kwargs.pop("tool_choice", None)
-                kwargs["messages"] = [
-                    m for m in kwargs.get("messages", []) if not tools.is_guidance(m)
-                ]
+                kwargs["messages"] = _strip_tool_turns(kwargs.get("messages", []))
                 if refusals is not None:
                     refusals.append(str(e)[:200])
                 continue
@@ -2503,9 +2950,12 @@ def open_completion(client, kwargs, skip_thinking=False, refusals=None, sent=Non
 
 
 def newest_image_id(last_messages, room_id):
-    """The id of the newest message carrying an image (only it gets
-    base64), or None."""
+    """The id of the newest user message carrying an image (only it gets
+    base64), or None. Assistant messages are excluded so a model sharing or
+    generating an image does not displace the user's image."""
     for msg in last_messages:  # newest first
+        if is_system_user(msg.username):
+            continue
         is_image_msg = (
             msg.is_base64_image()
             or extract_external_image_url(msg.content)
@@ -2551,9 +3001,13 @@ def bare_model(model_name):
     return bool(limit and learned and learned[0] <= limit)
 
 
-def reply_history(room_name, model_name, resume=None):
+def reply_history(
+    room_name, model_name, resume=None, bare=False, probe=True, fetch_external=True
+):
     """(room_id, chat_history): the room's latest messages, oldest first, as
-    model_name reads them. A resumed reply is left out of its own history."""
+    model_name reads them. Returns (None, []) when the room no longer exists.
+    A resumed reply is left out of its own history. When `bare` is True,
+    assistant turns are emitted as plain text without tool_calls/tool turns."""
     limit = history_limit(model_name)
 
     # Check if this is a vision-capable model
@@ -2562,7 +3016,9 @@ def reply_history(room_name, model_name, resume=None):
         print(f"Vision model detected: {model_name}")
 
     with app.app_context():
-        room = get_room(room_name)
+        room = get_room(room_name, create=False)
+        if room is None:
+            return None, []
         room_id = room.id  # Save room_id to avoid DetachedInstanceError later
         visible = Message.visible(room_id)
         if resume:
@@ -2571,7 +3027,7 @@ def reply_history(room_name, model_name, resume=None):
         last_messages = visible.order_by(Message.id.desc()).limit(limit).all()
         # A model whose name says nothing is asked once whether it reads
         # images, & only when this room holds one (sees_images).
-        if not vision_enabled and newest_image_id(last_messages, room_id):
+        if probe and not vision_enabled and newest_image_id(last_messages, room_id):
             vision_enabled = sees_images(model_name)
 
         chat_history = []
@@ -2591,28 +3047,28 @@ def reply_history(room_name, model_name, resume=None):
             if is_image_msg and not vision_enabled:
                 continue
 
-            role = "assistant" if msg.username in SYSTEM_USERS else "user"
+            role = "assistant" if is_system_user(msg.username) else "user"
 
             # For vision: only include base64 for the most recent image
             # Older images are skipped entirely (they're just base64, no useful text)
             if vision_enabled and is_image_msg:
                 if msg.id == most_recent_image_id:
                     content = build_message_content(
-                        msg, vision_enabled, room_id=room_id
+                        msg,
+                        vision_enabled,
+                        room_id=room_id,
+                        fetch_external=fetch_external,
                     )
                     chat_history.append({"role": role, "content": content})
                 # Skip older image messages - they have no text context
                 continue
 
-            # Regular text message - always include, with the text & code
-            # files it carries inlined (& its images, for a vision model's
-            # newest image turn)
-            content = attachment_context(
-                msg.content,
-                room_id,
-                include_images=vision_enabled and msg.id == most_recent_image_id,
-            )
             if role == "assistant":
+                if bare:
+                    piece = without_echoed_notes(msg.content or "")
+                    content = attachment_context(piece, room_id) if piece else piece
+                    chat_history.append({"role": "assistant", "content": content})
+                    continue
                 # As it happened: words, the calls between them, their
                 # results (split on its saved words, where the trail's
                 # offsets point, then each piece's files inlined)
@@ -2626,17 +3082,34 @@ def reply_history(room_name, model_name, resume=None):
                         )
                     chat_history.append(turn)
                 continue
+
+            # Regular text message - always include, with the text & code
+            # files it carries inlined (& its images, for a vision model's
+            # newest image turn)
+            content = attachment_context(
+                msg.content,
+                room_id,
+                include_images=vision_enabled and msg.id == most_recent_image_id,
+            )
             chat_history.append({"role": role, "content": content})
     return room_id, chat_history
 
 
 def start_reply_message(model_name, room_id, resume=None):
     """The reply's Message: (msg_id, its words so far, its finished tool
-    calls), or None when the message a resume names is gone."""
+    calls), or None when the room or message a resume names is gone."""
+    if room_id is None:
+        return None
     if resume:
         with app.app_context():
+            if db.session.get(Room, room_id) is None:
+                return None
             resumed_message = db.session.get(Message, resume["message_id"])
-            if resumed_message is None:
+            if (
+                resumed_message is None
+                or resumed_message.deleted_at is not None
+                or resumed_message.superseded_by_id is not None
+            ):
                 return None
             resumed_trail = [
                 entry
@@ -2646,10 +3119,21 @@ def start_reply_message(model_name, room_id, resume=None):
             return resumed_message.id, resumed_message.content or "", resumed_trail
     # save empty message, we need the ID when we chunk the response.
     with app.app_context():
+        if isinstance(room_id, int) and db.session.get(Room, room_id) is None:
+            return None
         new_message = Message(username=model_name, content="", room_id=room_id)
         db.session.add(new_message)
         db.session.commit()
         return new_message.id, "", []
+
+
+def _close(stream):
+    close = getattr(stream, "close", None)
+    if close:
+        try:
+            close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 class ReplyStream:
@@ -2746,9 +3230,12 @@ class ReplyStream:
         return True
 
     def still_said(self, message_id):
-        """False once a queued message was deleted or replaced by an edit:
-        what Message.visible() hides no model reads, queued or not."""
+        """False once the room is gone or a queued message was deleted or
+        replaced by an edit: what Message.visible() hides no model reads,
+        queued or not."""
         with app.app_context():
+            if Room.query.filter_by(name=self.room_name).first() is None:
+                return False
             message = db.session.get(Message, message_id)
             return message is None or (
                 message.deleted_at is None and message.superseded_by_id is None
@@ -2822,9 +3309,12 @@ class ReplyStream:
             now["thinking"] = "".join(self.thinking_parts)
         return now
 
+    def _use_client(self, client):
+        self.openai_client = client
+
     def prepare(self, tool_context, resume):
         """The first ask's arguments, with the tools this reply may call."""
-        model_name, openai_client = self.model_name, self.openai_client
+        model_name = self.model_name
         room_name = self.room_name
         self.create_kwargs = {
             "model": model_name,
@@ -2845,7 +3335,11 @@ class ReplyStream:
                 summarize=(
                     (
                         lambda previous, fresh, final=False: summarize_delegate(
-                            openai_client, model_name, previous, fresh, final=final
+                            self.openai_client,
+                            model_name,
+                            previous,
+                            fresh,
+                            final=final,
                         )
                     )
                     if tools.policy.delegate_summaries_enabled()
@@ -2853,7 +3347,7 @@ class ReplyStream:
                 ),
                 checkpoint=lambda state: self.save_checkpoint(state),
                 oversee=lambda digest: oversee_delegate(
-                    openai_client, model_name, digest
+                    self.openai_client, model_name, digest
                 ),
                 notes=self.forward_steering,
             )
@@ -2900,6 +3394,7 @@ class ReplyStream:
             self.create_kwargs,
             skip_thinking=not self.enable_thinking,
             refusals=self.tool_refusals,
+            sent=self.sent,
         )
 
     def open_ask(self, kwargs, skip_thinking, remember=True):
@@ -2917,6 +3412,7 @@ class ReplyStream:
                 refusals=self.tool_refusals,
                 sent=self.sent,
             ),
+            on_client=self._use_client,
         )
 
     def carry_on(self, error, ask_start):
@@ -2924,6 +3420,7 @@ class ReplyStream:
         what it wrote of this ask (from ask_start) to continue from, up to
         stream_retries() times a reply. The new stream, or None when the
         reply ends here (saying why)."""
+        self.finish_reason = None
         if self.room_name in stop_requests or self.last_ask is None:
             return None
         self.stream_breaks += 1
@@ -2956,25 +3453,44 @@ class ReplyStream:
         """The first ask failed: the reply becomes its error."""
         msg_id, model_name = self.msg_id, self.model_name
         live_replies.pop(msg_id, None)
+        cancellation_requests.pop(msg_id, None)
+        stored = False
+        message_content = f"{model_name} Error: {e}"
         with app.app_context():
-            message_content = f"{model_name} Error: {e}"
             new_message = (
                 db.session.query(Message).filter(Message.id == msg_id).one_or_none()
             )
-            if new_message:
+            if (
+                new_message is not None
+                and new_message.deleted_at is None
+                and new_message.superseded_by_id is None
+            ):
                 new_message.content = message_content
+                new_message.resume_state = None
                 new_message.count_tokens(fresh=True)
                 db.session.add(new_message)
                 db.session.commit()
-        socketio.emit(
-            "chat_message",
-            {
-                "id": msg_id,
-                "username": model_name,
-                "content": message_content,
-            },
-            room=self.room_name,
-        )
+                chain.append(
+                    self.room_id,
+                    self.room_name,
+                    "assistant",
+                    messageId=msg_id,
+                    model=model_name,
+                    contentSha256=chain.sha256_text(message_content),
+                    toolsOffered=list(getattr(self, "offered", None) or []),
+                    toolEvents=list(self.tool_events),
+                )
+                stored = True
+        if stored:
+            socketio.emit(
+                "chat_message",
+                {
+                    "id": msg_id,
+                    "username": model_name,
+                    "content": message_content,
+                },
+                room=self.room_name,
+            )
         socketio.emit("delete_processing_message", msg_id, room=self.room_name)
 
     def emit_content(self, content):
@@ -3004,6 +3520,7 @@ class ReplyStream:
         """Stream one completion into our reply. Returns (looped, cut at the
         token cap, thinking ran past budget_chars before any answer)."""
         msg_id, room_name = self.msg_id, self.room_name
+        self.finish_reason = None
         # One guard per channel: a model looping in its thinking or its
         # answer is cut off, and closing our stream makes the server stop.
         thinking_guard, answer_guard = RepetitionGuard(), RepetitionGuard()
@@ -3016,7 +3533,7 @@ class ReplyStream:
                     if cancellation_requests.get(msg_id) or room_name in stop_requests:
                         cancellation_requests.pop(msg_id, None)
                         # Hang up, so the model server stops generating too.
-                        getattr(chunks, "close", lambda: None)()
+                        _close(chunks)
                         return None, False, False
                     if not chunk.choices:
                         continue
@@ -3035,15 +3552,16 @@ class ReplyStream:
                         delta, "reasoning", None
                     )
                     if reasoning:
+                        self.thinking_parts.append(reasoning)
                         socketio.emit(
                             "message_chunk",
                             {"id": msg_id, "reasoning_content": reasoning},
                             room=room_name,
                         )
                         socketio.sleep(0)
-                        self.thinking_parts.append(reasoning)
                         thought += len(reasoning)
                         if thinking_guard.add(reasoning):
+                            _close(chunks)
                             return ("thinking", thinking_guard.looping), False, False
                         if budget_chars and self.first_chunk and thought > budget_chars:
                             return None, False, True
@@ -3055,6 +3573,7 @@ class ReplyStream:
                     if content:
                         self.emit_content(content)
                         if answer_guard.add(content):
+                            _close(chunks)
                             return ("reply", answer_guard.looping), False, False
                 return None, cut, False
             except Exception as e:  # noqa: BLE001 — a broken stream carries on
@@ -3076,7 +3595,11 @@ class ReplyStream:
         )
         with app.app_context():
             reply = db.session.get(Message, self.msg_id)
-            if reply is not None:
+            if (
+                reply is not None
+                and reply.deleted_at is None
+                and reply.superseded_by_id is None
+            ):
                 reply.resume_state = json.dumps(checkpoint)
                 db.session.commit()
 
@@ -3091,7 +3614,11 @@ class ReplyStream:
         self.shown_trail = list(trail)
         with app.app_context():
             reply = db.session.get(Message, self.msg_id)
-            if reply is not None:
+            if (
+                reply is not None
+                and reply.deleted_at is None
+                and reply.superseded_by_id is None
+            ):
                 reply.content = self.buffer
                 reply.tool_trail = json.dumps(trail) if trail else None
                 db.session.commit()
@@ -3283,7 +3810,13 @@ class ReplyStream:
         would end on words announcing a step (fox, 2026-11-25: "Let me grab
         the last few I'm missing" & nothing after). Once a reply; True asks
         again with LOST_CALL."""
-        if self.finish_reason != "tool_calls" or self.lost_call_asked:
+        if (
+            self.finish_reason != "tool_calls"
+            or self.lost_call_asked
+            or self.room_name in stop_requests
+            or self.looped
+            or self.notice
+        ):
             return False
         if self.tool_calls is None or self.tool_calls.calls:
             return False
@@ -3328,6 +3861,10 @@ class ReplyStream:
                     f"\n\n_Stopped: the conversation left only {room:,} tokens of "
                     "the model's context for this answer._"
                 )
+            elif "max_tokens" in self.sent and room is None:
+                # max_tokens was dropped after a context refusal: the server
+                # stopped at its own context limit, not our cap.
+                self.notice = "\n\n_Stopped: the model reached its context limit._"
             elif self.cap:
                 self.notice = (
                     f"\n\n_Stopped at our {self.cap}-token limit ({self.cap_name})._"
@@ -3428,12 +3965,17 @@ class ReplyStream:
         """Save the whole reply, tell the room it is complete & offer
         follow-ups."""
         msg_id, room_name, buffer = self.msg_id, self.room_name, self.buffer
+        stored = False
         # Save the entire completion to the database
         with app.app_context():
             new_message = (
                 db.session.query(Message).filter(Message.id == msg_id).one_or_none()
             )
-            if new_message:
+            if (
+                new_message is not None
+                and new_message.deleted_at is None
+                and new_message.superseded_by_id is None
+            ):
                 new_message.content = buffer
                 new_message.thinking = "".join(self.thinking_parts) or None
                 new_message.tool_trail = (
@@ -3455,11 +3997,16 @@ class ReplyStream:
                     toolEvents=list(self.tool_events),
                 )
                 chain.checkpoint(self.room_id)
+                stored = True
 
         # The end of a reply is authoritative: its whole text & thinking go
         # with the signal, so a page that missed a chunk (a dropped socket,
         # a tab asleep) never keeps a short reply marked complete.
         live_replies.pop(msg_id, None)
+        cancellation_requests.pop(msg_id, None)
+        if not stored:
+            socketio.emit("delete_processing_message", msg_id, room=room_name)
+            return
         socketio.emit(
             "message_chunk",
             {
@@ -3510,7 +4057,10 @@ def chat_gpt(
     the tool call it was waiting on."""
     asked_as = model_name
     openai_client, model_name = get_openai_client_and_model(model_name)
-    room_id, chat_history = reply_history(room_name, model_name, resume)
+    is_bare = bare_model(model_name) or bool(tool_context and tool_context.bare)
+    room_id, chat_history = reply_history(room_name, model_name, resume, bare=is_bare)
+    if room_id is None:
+        return None
     started = start_reply_message(model_name, room_id, resume)
     if started is None:
         return None
@@ -3536,6 +4086,7 @@ def chat_gpt(
         # must too), it streams no more & takes no more messages.
         if live_replies.get(reply.msg_id) is reply:
             del live_replies[reply.msg_id]
+        cancellation_requests.pop(reply.msg_id, None)
         follow_steering(reply, enable_thinking)
     if finished:
         # Beside us, never inside: titling asks a model, & while we wait on
@@ -3552,13 +4103,20 @@ def chat_claude(
     & ReplyStream carry it, so the room hears & keeps it as any reply;
     it calls no tools, thinks nowhere we see & is never steered or
     resumed (it is not in live_replies)."""
-    room_id, chat_history = reply_history(room_name, model_name)
+    if model_name and model_name not in SYSTEM_USERS:
+        SYSTEM_USERS.append(model_name)
+    room_id, chat_history = reply_history(room_name, model_name, bare=True)
+    if room_id is None:
+        return None
+    started = start_reply_message(model_name, room_id)
+    if started is None:
+        return None
     reply = ReplyStream(
         username,
         room_name,
         model_name,
         room_id,
-        start_reply_message(model_name, room_id),
+        started,
         None,
         False,
         None,
@@ -3580,6 +4138,8 @@ def chat_claude(
         reply.fail(f"AWS Bedrock: {e}")
         # exit early to avoid clobbering the error message.
         return None
+    finally:
+        cancellation_requests.pop(reply.msg_id, None)
     reply.finish()
     # Beside us, never inside: see chat_gpt.
     gevent.spawn(title_untitled_room, room_name)
@@ -3596,7 +4156,12 @@ def stream_reply(reply, resume):
         reply.chunks = (
             None
             if resume
-            else open_with_failover(openai_client, model_name, reply.open_stream)
+            else open_with_failover(
+                openai_client,
+                model_name,
+                reply.open_stream,
+                on_client=reply._use_client,
+            )
         )
     except Exception as e:
         reply.fail(e)
@@ -3647,9 +4212,13 @@ def oversee_delegate(openai_client, model_name, digest):
     """The overseer's one-line review of a delegate (tools/oversight.py):
     the task, how long it has run & since it last moved, its vitals & its
     newest activity."""
-    vitals = digest.get("vitals") or {}
-    plan = vitals.get("plan") or {}
-    files = vitals.get("files") or {}
+    digest = digest if isinstance(digest, dict) else {}
+    raw_vitals = digest.get("vitals")
+    vitals = raw_vitals if isinstance(raw_vitals, dict) else {}
+    raw_plan = vitals.get("plan")
+    plan = raw_plan if isinstance(raw_plan, dict) else {}
+    raw_files = vitals.get("files")
+    files = raw_files if isinstance(raw_files, dict) else {}
     facts = [
         f"Running {digest.get('elapsed')}; last progress {digest.get('since_progress')} ago.",
         f"Plan: {plan.get('done', '?')}/{plan.get('total', '?')} done"
@@ -3771,9 +4340,9 @@ def gpt_generate_room_title(messages):
     # first ("System message must be at the beginning"), and a transcript
     # never asks the model to continue anyone's turn.
     transcript = "\n\n".join(
-        f"{msg.username}: {msg.content[:TITLE_MESSAGE_CHARS]}"
+        f"{msg.username}: {(msg.content or '')[:TITLE_MESSAGE_CHARS]}"
         for msg in reversed(messages)
-        if not msg.is_base64_image()
+        if msg.content and not msg.is_base64_image()
     )
     if not transcript:
         return None
@@ -3801,14 +4370,31 @@ def gpt_generate_room_title(messages):
         print(f"[WARN] Room title generation failed: {e}")
         return None
 
-    title = strip_reasoning(response.choices[0].message.content)
-    return title.replace('"', "")
+    raw = response.choices[0].message.content if response.choices else None
+    if not raw:
+        return None
+    title = strip_reasoning(raw)
+    return title.replace('"', "").strip() or None
 
 
 # Most recent messages a first title reads; a new chat has only a few.
 TITLE_CONTEXT_MESSAGES = 20
 # An untitled room is titled on join once it holds a message & a reply.
 TITLE_MIN_MESSAGES = 2
+# Rooms currently being auto-titled & rooms whose last auto-title failed
+# (cooldown prevents repeated reconnects from hammering a failing model).
+_titling_rooms = set()
+_titling_failed_at = Recent(1000)
+TITLE_RETRY_COOLDOWN_S = 60
+
+
+def _should_auto_title(room_name):
+    if room_name in _titling_rooms:
+        return False
+    failed_at = _titling_failed_at.get(room_name)
+    if failed_at is not None and time.time() - failed_at < TITLE_RETRY_COOLDOWN_S:
+        return False
+    return True
 
 
 def backfill_titles():
@@ -3837,54 +4423,69 @@ def title_untitled_room(room_name):
     sidebars show a title instead of a room's slug from the start. A room
     that already has a title keeps it (/title new replaces one on demand).
     """
-    with app.app_context():
-        room = Room.query.filter_by(name=room_name).first()
-        if room is None or room.title:
-            return
-        recent = (
-            Message.visible(room.id)
-            .order_by(Message.id.desc())
-            .limit(TITLE_CONTEXT_MESSAGES)
-            .all()
-        )
-        try:
-            title = (gpt_generate_room_title(recent) or "").strip()[:100]
-        except Exception as e:
-            # Best effort: a reply with no content (a model that only
-            # reasoned) or no choices never breaks the reply it follows.
-            print(f"[WARN] Room title generation failed: {e}")
-            return
-        if not title:
-            return
-        # The model call yields to other greenlets: another join or reply may
-        # have titled this room meanwhile, or someone ran /title new. Save
-        # only while the room is still untitled, in one conditional UPDATE.
-        saved = Room.query.filter(
-            Room.id == room.id, db.or_(Room.title.is_(None), Room.title == "")
-        ).update({"title": title}, synchronize_session=False)
-        db.session.commit()
-        if not saved:
-            return
-        db.session.refresh(room)
-        socketio.emit("update_room_title", {"title": title}, room=room.name)
-        emit_room_list_update(room, {"id": room.id, "name": room.name, "title": title})
+    if not _should_auto_title(room_name):
+        return
+    _titling_rooms.add(room_name)
+    try:
+        with app.app_context():
+            room = Room.query.filter_by(name=room_name).first()
+            if room is None or room.title:
+                return
+            recent = (
+                Message.visible(room.id)
+                .order_by(Message.id.desc())
+                .limit(TITLE_CONTEXT_MESSAGES)
+                .all()
+            )
+            try:
+                title = " ".join((gpt_generate_room_title(recent) or "").split())[:100]
+            except Exception as e:
+                # Best effort: a reply with no content (a model that only
+                # reasoned) or no choices never breaks the reply it follows.
+                print(f"[WARN] Room title generation failed: {e}")
+                _titling_failed_at[room_name] = time.time()
+                return
+            if not title:
+                _titling_failed_at[room_name] = time.time()
+                return
+            _titling_failed_at.pop(room_name, None)
+            # The model call yields to other greenlets: another join or reply may
+            # have titled this room meanwhile, or someone ran /title new. Save
+            # only while the room is still untitled, in one conditional UPDATE.
+            saved = Room.query.filter(
+                Room.id == room.id, db.or_(Room.title.is_(None), Room.title == "")
+            ).update({"title": title}, synchronize_session=False)
+            db.session.commit()
+            if not saved:
+                return
+            db.session.refresh(room)
+            socketio.emit("update_room_title", {"title": title}, room=room.name)
+            emit_room_list_update(
+                room, {"id": room.id, "name": room.name, "title": title}
+            )
+    finally:
+        _titling_rooms.discard(room_name)
 
 
 def retitle_room(room):
     """A fresh title from a room's conversation, saved & sent to its page &
     every sidebar showing it; None when no model answered."""
+    room_id = room.id
     recent = (
-        Message.visible(room.id)
+        Message.visible(room_id)
         .order_by(Message.id.desc())
         .limit(TITLE_CONTEXT_MESSAGES)
         .all()
     )
     try:
-        title = (gpt_generate_room_title(recent) or "").strip()[:100]
+        title = " ".join((gpt_generate_room_title(recent) or "").split())[:100]
     except Exception as e:
         print(f"[WARN] Room title generation failed: {e}")
         return None
     if not title:
+        return None
+    room = db.session.get(Room, room_id)
+    if room is None:
         return None
     set_room_title(room, title)
     return title
@@ -3901,32 +4502,16 @@ def set_room_title(room, title):
 
 def generate_new_title(room_name, username):
     with app.app_context():
-        room = get_room(room_name)
-        # Get the last few messages to generate a title
-        last_messages = (
-            Message.visible(room.id)
-            .order_by(Message.id.desc())
-            .limit(1000)  # Adjust the limit as needed
-            .all()
-        )
-
-        # Generate the title using the messages
-        new_title = gpt_generate_room_title(last_messages)
-        if not new_title:
-            # No model reachable — keep the existing title.
+        room = Room.query.filter_by(name=room_name).first()
+        if room is None:
             return
-
-        # Update the room title in the database
-        room.title = new_title
-        db.session.add(room)
-        db.session.commit()
-
-        # Emit the new title to the room.
-        socketio.emit("update_room_title", {"title": new_title}, room=room_name)
-
-        # Emit an event to update this rooms title in the sidebar for all users.
-        updated_room_data = {"id": room.id, "name": room.name, "title": room.title}
-        emit_room_list_update(room, updated_room_data)
+        new_title = retitle_room(room)
+        if not new_title:
+            # No model reachable or room gone — keep the existing title.
+            return
+        room = Room.query.filter_by(name=room_name).first()
+        if room is None:
+            return
 
         # Optionally, send a confirmation message to the room
         confirmation_message = f"New title created: {new_title}"
@@ -3935,6 +4520,14 @@ def generate_new_title(room_name, username):
         )
         db.session.add(new_message)
         db.session.commit()
+        chain.append(
+            room.id,
+            room.name,
+            "user",
+            messageId=new_message.id,
+            username=username,
+            contentSha256=chain.sha256_text(confirmation_message),
+        )
         socketio.emit(
             "chat_message",
             {
@@ -3954,19 +4547,35 @@ def generate_image(room_name, message, username, model):
     the room's rule)."""
     import html
 
-    image, error = None, "it sent no image"
+    image, error, revised_prompt = None, "it sent no image", ""
+    response = None
     try:
-        client = get_client_for_model(model) or OpenAI()
-        response = client.images.generate(**image_request(model, message))
-        first = response.data[0]
-        if getattr(first, "b64_json", None):
-            image = base64.b64decode(first.b64_json)
-        revised_prompt = getattr(first, "revised_prompt", None) or ""
+        endpoints = endpoints_for_model(model)
+        found = healthy_endpoint_for_model(model)
+        first_client = (
+            found[0]
+            if found
+            else (endpoints[0][0] if endpoints else get_client_for_model(model))
+        )
+        if first_client is None:
+            error = f"image model {model} is not configured"
+        else:
+            response = open_with_failover(
+                first_client,
+                model,
+                lambda client: client.images.generate(**image_request(model, message)),
+            )
+            first = response.data[0]
+            if getattr(first, "b64_json", None):
+                image = base64.b64decode(first.b64_json)
+            revised_prompt = getattr(first, "revised_prompt", None) or ""
     except Exception as e:
         error = e
 
     with app.app_context():
-        room = get_room(room_name)
+        room = Room.query.filter_by(name=room_name).first()
+        if room is None:
+            return
         if image is None:
             content = f"Error generating image with {model}: {html.escape(str(error))}"
         else:
@@ -3980,6 +4589,14 @@ def generate_image(room_name, message, username, model):
         new_message = Message(username=model, content=content, room_id=room.id)
         db.session.add(new_message)
         db.session.commit()
+        chain.append(
+            room.id,
+            room.name,
+            "assistant",
+            messageId=new_message.id,
+            model=model,
+            contentSha256=chain.sha256_text(content),
+        )
         # Its "Processing..." placeholder goes (the oldest one in the room).
         socketio.emit("delete_processing_message", new_message.id, room=room_name)
         socketio.emit(
@@ -4073,12 +4690,26 @@ def backfill_blobs():
     with app.app_context():
         found = Message.query.filter(Message.content.contains(";base64,")).all()
         for msg in found:
+            room = db.session.get(Room, msg.room_id)
+            had_chain = bool(room is not None and chain.events(chain.chain_of(room)))
             content, count = inline_images_to_attachments(
                 msg.content, msg.room_id, msg.username or "system"
             )
             if count:
                 msg.content = content
                 db.session.commit()
+                if had_chain:
+                    room = db.session.get(Room, msg.room_id)
+                    if room is not None:
+                        chain.append(
+                            room.id,
+                            room.name,
+                            "edit",
+                            messageId=msg.id,
+                            username=msg.username,
+                            contentSha256=chain.sha256_text(content),
+                            by="system",
+                        )
                 moved += count
                 changed += 1
                 print(f"[INFO] message {msg.id}: {count} image(s) -> blob store")
@@ -4086,23 +4717,28 @@ def backfill_blobs():
 
 
 def cancel_generation(room_name):
+    """Stop active replies streaming in `room_name` via `stop_requests`
+    (matching the Stop button), without resurrecting deleted rooms or
+    leaking non-live message IDs into `cancellation_requests`."""
     with app.app_context():
-        room = get_room(room_name)
-        # Get the most recent message for the room that is being generated
-        latest_message = (
-            Message.visible(room.id).order_by(Message.id.desc()).offset(1).first()
-        )
-
-    if latest_message:
-        # Set the cancellation request for the given message ID
-        cancellation_requests[latest_message.id] = True
-        # Optionally, inform the user that the generation has been canceled
+        room = Room.query.filter_by(name=room_name).first()
+        if room is None:
+            return
+    count = streaming_replies.get(room_name, 0)
+    live_in_room = [
+        msg_id for msg_id, r in list(live_replies.items()) if r.room_name == room_name
+    ]
+    if count or live_in_room:
+        if count:
+            stop_requests.add(room_name)
+        for msg_id in live_in_room:
+            cancellation_requests[msg_id] = True
         socketio.emit(
             "chat_message",
             {
                 "id": notice_id(),
                 "username": "System",
-                "content": f"Generation for message ID {latest_message.id} has been canceled.",
+                "content": "_Stopping active replies in this room._",
             },
             room=room_name,
         )

@@ -57,6 +57,13 @@
         button.disabled = true;
         errorEl.textContent = '';
         try {
+            // Check handoff storage before creating a room so blocked storage
+            // never leaves an orphan empty room behind.
+            if (!canKeepPendingMessage()) {
+                errorEl.textContent = 'This browser would not keep what to start (storage blocked or full), so no room was started. Allow site storage & try again.';
+                button.disabled = false;
+                return;
+            }
             const room = await createChatRoom(card.dataset.title, false);
             // Without this handoff the new room would open with nothing running.
             if (!keepPendingMessage(room.name, `/activity ${card.dataset.path}`, 'None')) {

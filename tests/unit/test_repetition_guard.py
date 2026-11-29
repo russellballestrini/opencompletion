@@ -122,10 +122,22 @@ class LoopingStream:
         self.closed = True
 
 
+def _ensure_room(name="muppets"):
+    from models import Room, db
+
+    room = Room.query.filter_by(name=name).first()
+    if room is None:
+        room = Room(name=name)
+        db.session.add(room)
+        db.session.commit()
+    return room
+
+
 def test_chat_hangs_up_on_a_looping_model(test_app, monkeypatch):
     import app as app_module
     from models import Message
 
+    _ensure_room("muppets")
     monkeypatch.delenv("OPENCOMPLETION_REPEAT_LIMIT", raising=False)
     stream = LoopingStream()
     sent = {}
@@ -155,6 +167,7 @@ def test_a_reply_cut_at_our_token_cap_says_so(test_app, monkeypatch):
     import app as app_module
     from models import Message
 
+    _ensure_room("muppets")
     monkeypatch.delenv("OPENCOMPLETION_MAX_TOKENS", raising=False)
 
     def stream():
@@ -200,6 +213,7 @@ class Stream(list):
 
 
 def run_chat(app_module, monkeypatch, create):
+    _ensure_room("muppets")
     client = SimpleNamespace(
         chat=SimpleNamespace(completions=SimpleNamespace(create=create))
     )
@@ -438,7 +452,7 @@ def test_a_prompt_past_the_context_drops_its_oldest_turns(monkeypatch):
     big = "y" * 30000
     history = [
         {"role": "system", "content": "tools: ..."},
-        {"role": "user", "content": "old question"},
+        {"role": "user", "content": "old question " + big + big},
         {"role": "assistant", "content": "", "tool_calls": [{"id": "p1"}]},
         {"role": "tool", "tool_call_id": "p1", "content": big},
         {"role": "assistant", "content": "old answer " + big},
@@ -452,5 +466,5 @@ def test_a_prompt_past_the_context_drops_its_oldest_turns(monkeypatch):
     assert app_module.open_completion(client, kwargs) == "stream"
     sent = calls[-1]["messages"]
     assert [m["role"] for m in sent] == ["system", "user", "assistant", "tool"]
-    assert sent[1]["content"] == "new question"  # the current turn is whole
+    assert sent[1]["content"].endswith("new question")  # the current turn is whole
     assert sent[3]["content"] == "fresh result"

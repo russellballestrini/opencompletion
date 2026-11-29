@@ -21,6 +21,12 @@ const statusEl = document.getElementById('composer-status');
 // True from Send until the new chat's page takes over (showPending).
 let pending = false;
 const modeButtons = [...document.querySelectorAll('.mode-btn')];
+// Auto-grow as you type (attached before keepDraft so a restored multi-line
+// draft sizes the box immediately on its synthetic input event).
+input.addEventListener('input', () => {
+    input.style.height = 'auto';
+    input.style.height = `${Math.min(input.scrollHeight, 240)}px`;
+});
 // Attach & speak (static/js/composer.js), in our message box.
 const homeTools = composerTools(composer, input);
 // Home's unsent words, kept apart from every room's.
@@ -175,6 +181,12 @@ async function startChat() {
         }
     }
     try {
+        // Check handoff storage before creating a room or uploading files so
+        // blocked storage never leaves an orphan empty room behind.
+        if (!canKeepPendingMessage()) {
+            failPending('This browser would not keep your message (storage blocked or full), so the chat was not opened. Allow site storage & try again.');
+            return;
+        }
         const made = await createChatRoom(message || homeTools.firstFileName(), mode === 'private');
         const room = made.name;
         // Files upload into the new chat & go as links below the text.
@@ -207,17 +219,12 @@ composer.addEventListener('submit', event => {
     startChat();
 });
 
-// Enter sends, Shift+Enter makes a new line, our box grows as you type.
+// Enter sends, Shift+Enter makes a new line.
 input.addEventListener('keydown', event => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
         event.preventDefault();
         startChat();
     }
-});
-
-input.addEventListener('input', () => {
-    input.style.height = 'auto';
-    input.style.height = `${Math.min(input.scrollHeight, 240)}px`;
 });
 
 showMode();

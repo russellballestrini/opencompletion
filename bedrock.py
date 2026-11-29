@@ -16,14 +16,19 @@ DEFAULT_REGION = "us-west-2"
 MAX_TOKENS = 4096
 
 
+def models():
+    """Model ids configured in OPENCOMPLETION_BEDROCK_MODELS (comma separated)."""
+    named = os.environ.get("OPENCOMPLETION_BEDROCK_MODELS", "")
+    return [name.strip() for name in named.split(",") if name.strip()]
+
+
 def allowed(model):
     """True for a model id we may ask Bedrock for: one named in
     OPENCOMPLETION_BEDROCK_MODELS (comma separated; unset = none). A model
     id comes from whoever posts a message, & what we send Bedrock is
     asked under our AWS credentials, so never any id that merely looks
     like one of its Claude models."""
-    named = os.environ.get("OPENCOMPLETION_BEDROCK_MODELS", "")
-    return str(model) in {name.strip() for name in named.split(",") if name.strip()}
+    return str(model) in set(models())
 
 
 def text_of(content):
@@ -41,8 +46,9 @@ def text_of(content):
 
 def messages(chat_history):
     """Our room's history as Bedrock's Claude takes it: people's & models'
-    words only (no system or tool turns, no images), & never two turns
-    running from one role, which it refuses: their words are joined."""
+    words only (no system or tool turns, no images), never two turns
+    running from one role (their words are joined), & starting on a user
+    turn (Bedrock refuses a conversation beginning with assistant)."""
     grouped = []
     for turn in chat_history:
         role, words = turn.get("role"), text_of(turn.get("content"))
@@ -52,6 +58,8 @@ def messages(chat_history):
             grouped[-1]["content"] += " " + words
         else:
             grouped.append({"role": role, "content": words})
+    while grouped and grouped[0]["role"] != "user":
+        grouped.pop(0)
     return grouped
 
 
@@ -76,8 +84,6 @@ def request(model_name, chat_history):
                 "messages": messages(chat_history),
                 "max_tokens": MAX_TOKENS,
                 "temperature": 0,
-                "top_k": 250,
-                "top_p": 0.999,
                 "stop_sequences": ["\n\nHuman:"],
                 "anthropic_version": "bedrock-2023-05-31",
             }

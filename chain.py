@@ -34,10 +34,13 @@ to (<dir>/opencompletion-<chain>.jsonl), for an outside witness such as
 unfirehose's ingester.
 """
 
+import fcntl
 import hashlib
 import json
 import os
 import re
+import threading
+import weakref
 from datetime import datetime, timezone
 
 from sqlalchemy.exc import IntegrityError
@@ -47,7 +50,31 @@ from models import Message, Room, RoomCheckpoint, RoomEvent, db
 
 SCHEMA = "opencompletion-room/1"
 ATTEMPTS = 5  # two writers racing for one seq: the loser re-reads the head
+CONTENT_EVENT_TYPES = frozenset({"user", "assistant", "edit", "restore", "fork"})
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _build = {}
+_chain_locks_guard = threading.Lock()
+_chain_locks = weakref.WeakValueDictionary()
+
+
+class _LockHandle:
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self):
+        self.lock = threading.Lock()
+
+
+def _chain_lock(chain):
+    with _chain_locks_guard:
+        handle = _chain_locks.get(chain)
+        if handle is None:
+            handle = _LockHandle()
+            _chain_locks[chain] = handle
+        return handle
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def sha256_text(text):
@@ -90,50 +117,61 @@ def _head(chain):
 def append(room_id, room_name, kind, **fields):
     """Chain one event into a room's history; its hash, or None when it
     couldn't be (logged). `fields` go into the hashed line as they are."""
-    for _ in range(ATTEMPTS):
-        try:
-            chain = current_chain(room_id)
-            if not chain:
-                return None
-            head = _head(chain)
-            seq = head.seq + 1 if head else 0
-            body = {
-                "$schema": SCHEMA,
-                "type": kind,
-                "timestamp": datetime.now(timezone.utc).isoformat(
-                    timespec="milliseconds"
-                ),
-                "chain": chain,
-                "room": room_name,
-                "roomId": room_id,
-                "seq": seq,
-                "build": build_commit(),
-                **P.version_fields(),
-                **fields,
-            }
-            line, digest = P.chain_line(body, head.hash if head else None, default=str)
-            db.session.add(
-                RoomEvent(
-                    chain=chain,
-                    room_id=room_id,
-                    room_name=room_name or "",
-                    seq=seq,
-                    type=kind,
-                    message_id=fields.get("messageId"),
-                    line=line.decode("utf-8"),
-                    hash=digest,
+    try:
+        chain = current_chain(room_id)
+    except Exception as e:  # noqa: BLE001 — evidence, never an outage
+        db.session.rollback()
+        print(f"[WARN] chain: {kind} event for room {room_id} not chained: {e}")
+        return None
+    if not chain:
+        return None
+    lock_handle = _chain_lock(chain)
+    with lock_handle.lock:
+        for _ in range(ATTEMPTS):
+            try:
+                if current_chain(room_id) != chain:
+                    return None
+                head = _head(chain)
+                seq = head.seq + 1 if head else 0
+                body = {
+                    "$schema": SCHEMA,
+                    "type": kind,
+                    "timestamp": datetime.now(timezone.utc).isoformat(
+                        timespec="milliseconds"
+                    ),
+                    "chain": chain,
+                    "room": room_name,
+                    "roomId": room_id,
+                    "seq": seq,
+                    "build": build_commit(),
+                    **P.version_fields(),
+                    **fields,
+                }
+                line, digest = P.chain_line(
+                    body, head.hash if head else None, default=str
                 )
-            )
-            db.session.commit()
-        except IntegrityError:
-            db.session.rollback()  # another writer took this seq: retry
-            continue
-        except Exception as e:  # noqa: BLE001 — evidence, never an outage
-            db.session.rollback()
-            print(f"[WARN] chain: {kind} event for room {room_id} not chained: {e}")
-            return None
-        _mirror(chain, line)
-        return digest
+                db.session.add(
+                    RoomEvent(
+                        chain=chain,
+                        room_id=room_id,
+                        room_name=room_name or "",
+                        seq=seq,
+                        type=kind,
+                        message_id=fields.get("messageId"),
+                        line=line.decode("utf-8"),
+                        hash=digest,
+                    )
+                )
+                db.session.commit()
+            except IntegrityError:
+                db.session.rollback()  # another writer took this seq: retry
+                continue
+            except Exception as e:  # noqa: BLE001 — evidence, never an outage
+                db.session.rollback()
+                print(f"[WARN] chain: {kind} event for room {room_id} not chained: {e}")
+                return None
+            _mirror(chain, line)
+            return digest
     print(f"[WARN] chain: {kind} event for room {room_id} lost {ATTEMPTS} races")
     return None
 
@@ -147,8 +185,21 @@ def _mirror(chain, line):
         name = re.sub(r"[^0-9A-Za-z@._-]", "_", chain)
         path = os.path.join(folder, f"opencompletion-{name}.jsonl")
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        with os.fdopen(fd, "ab") as out:
-            out.write(line + b"\n")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                payload = line + b"\n"
+                view = memoryview(payload)
+                written = 0
+                while written < len(payload):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError("short write to chain mirror")
+                    written += n
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
     except OSError as e:
         print(f"[WARN] chain mirror: {e}")
 
@@ -193,13 +244,24 @@ def proof(chain, event_hash):
             RoomCheckpoint.chain == chain,
             RoomCheckpoint.upto_seq >= chained[index].seq,
         )
-        .order_by(RoomCheckpoint.id.desc())
+        .order_by(RoomCheckpoint.upto_seq.desc(), RoomCheckpoint.id.desc())
         .first()
     )
     if not mark:
         return None
+    if mark.upto_seq > chained[-1].seq:
+        chained = events(chain)
     covered = [e.hash for e in chained if e.seq <= mark.upto_seq]
+    if len(covered) != mark.upto_seq + 1:
+        chained = events(chain)
+        covered = [e.hash for e in chained if e.seq <= mark.upto_seq]
+        if len(covered) != mark.upto_seq + 1:
+            return None
+    if event_hash not in covered:
+        return None
     tree = P.MerkleTree.build(P.hash_leaf(bytes.fromhex(h)) for h in covered)
+    if tree.root.hex() != mark.root:
+        return None
     return {
         "proof": P.proof_to_dict(tree.proof(covered.index(event_hash))),
         "checkpoint": {"upto_seq": mark.upto_seq, "root": mark.root},
@@ -207,19 +269,46 @@ def proof(chain, event_hash):
 
 
 def verify(chain):
-    """A chain checked: the line rule & links (ChainState), seq order, every
-    checkpoint's root, &, while its room lives, its messages against the
-    digests their events recorded (a direct database edit shows)."""
+    """A chain checked: the line rule & links (ChainState), seq order, row
+    integrity, every checkpoint's root, &, while its room lives, its messages
+    against the digests their events recorded (a direct database edit shows)."""
     chained = events(chain)
     report = P.verify_lines(e.line.encode("utf-8") for e in chained)
     report["chain"] = chain
     report["room"] = chained[-1].room_name if chained else None
     report["seq_gaps"] = [e.seq for i, e in enumerate(chained) if e.seq != i]
-    hashes = [e.hash for e in chained]
+    row_mismatches = []
+    verified_hashes = []
+    for e in chained:
+        split = P.split_chained_line(e.line.encode("utf-8"))
+        if split is None:
+            row_mismatches.append(e.seq)
+            verified_hashes.append(None)
+            continue
+        preimage, claimed = split
+        computed = P.line_hash(preimage)
+        try:
+            body = json.loads(preimage)
+        except ValueError:
+            body = None
+        body_seq = body.get("seq") if isinstance(body, dict) else None
+        if (
+            e.hash != computed
+            or claimed != computed
+            or not _is_int(body_seq)
+            or e.seq != body_seq
+        ):
+            row_mismatches.append(e.seq)
+        verified_hashes.append(computed)
+    report["row_mismatches"] = row_mismatches
     bad_marks = []
     for mark in RoomCheckpoint.query.filter_by(chain=chain).all():
-        covered = hashes[: mark.upto_seq + 1]
-        if len(covered) != mark.upto_seq + 1 or P.session_root(covered) != mark.root:
+        covered = verified_hashes[: mark.upto_seq + 1]
+        if (
+            len(covered) != mark.upto_seq + 1
+            or any(h is None for h in covered)
+            or P.session_root(covered) != mark.root
+        ):
             bad_marks.append(mark.upto_seq)
     report["bad_checkpoints"] = bad_marks
     room_id = chained[0].room_id if chained else None
@@ -231,6 +320,7 @@ def verify(chain):
     report["ok"] = (
         report["state"] in (P.OPEN, P.VERIFIED)
         and not report["seq_gaps"]
+        and not row_mismatches
         and not bad_marks
         and not report["content_mismatches"]
     )
@@ -259,15 +349,19 @@ def _latest(chained):
 
 
 def _content_mismatches(chained, room_id):
-    """Ids of the room's messages whose words no longer match the last
-    digest chained for them; deleted ones are skipped."""
+    """Ids of the room's messages whose row is missing, moved to another
+    room, soft-deleted without a chain delete event, or whose words no
+    longer match the last digest chained for them."""
     latest = {mid: digest for mid, (_, digest) in _latest(chained).items()}
     mismatched = []
     for message_id, digest in latest.items():
         message = db.session.get(Message, message_id)
-        if message is None or message.room_id != room_id:
-            continue
-        if sha256_text(message.content) != digest:
+        if (
+            message is None
+            or message.room_id != room_id
+            or message.deleted_at is not None
+            or sha256_text(message.content) != digest
+        ):
             mismatched.append(message_id)
     return mismatched
 
@@ -287,12 +381,25 @@ def evidence(room):
         .order_by(RoomCheckpoint.upto_seq.desc(), RoomCheckpoint.id.desc())
         .first()
     )
+    made_checkpoint = False
     if mark is None or mark.upto_seq < chained[-1].seq:
-        mark = checkpoint(room.id) or mark
+        new_mark = checkpoint(room.id)
+        if new_mark is not None:
+            mark = new_mark
+            made_checkpoint = True
     if mark is None:
         return None
+    if made_checkpoint or mark.upto_seq > chained[-1].seq:
+        chained = events(key)
     covered = [e.hash for e in chained if e.seq <= mark.upto_seq]
+    if len(covered) != mark.upto_seq + 1:
+        chained = events(key)
+        covered = [e.hash for e in chained if e.seq <= mark.upto_seq]
+        if len(covered) != mark.upto_seq + 1:
+            return None
     tree = P.MerkleTree.build(P.hash_leaf(bytes.fromhex(h)) for h in covered)
+    if tree.root.hex() != mark.root:
+        return None
     where = {h: i for i, h in enumerate(covered)}
     messages = {}
     for message_id, (event, digest) in _latest(chained).items():
@@ -321,32 +428,65 @@ def verify_message(content, block, root=None):
     the root the reader trusts, e.g. from chain.jsonl or a witness)."""
     if not block:
         return False, "not chained"
-    split = P.split_chained_line(block["line"].encode("utf-8"))
+    if not isinstance(block, dict):
+        return False, "the chain block is malformed"
+    line = block.get("line")
+    event = block.get("event")
+    if not isinstance(line, str) or not isinstance(event, str):
+        return False, "the chain block is malformed"
+    split = P.split_chained_line(line.encode("utf-8"))
     # Hashed afresh: the hash a line carries in its tail is only a claim
     # (a line rewritten around new words still carries the old one).
-    if split is None or not (P.line_hash(split[0]) == split[1] == block["event"]):
+    if split is None or not (P.line_hash(split[0]) == split[1] == event):
         return False, "the event line does not hash to its event"
-    body = json.loads(split[0])
-    if body.get("type") == "fork":  # a fork's event records every copy
-        recorded = next(
+    try:
+        body = json.loads(split[0])
+    except ValueError:
+        return False, "the chain block is malformed"
+    if not isinstance(body, dict):
+        return False, "the chain block is malformed"
+    event_type = body.get("type")
+    if event_type not in CONTENT_EVENT_TYPES:
+        return False, "the event line does not record message words"
+    block_mid = block.get("messageId")
+    if event_type == "fork":  # a fork's event records every copy
+        copied = body.get("copied")
+        if not _is_int(block_mid) or not isinstance(copied, list):
+            return False, "the event line is about another message"
+        copy = next(
             (
-                c.get("contentSha256")
-                for c in body.get("copied") or []
-                if c.get("messageId") == block.get("messageId")
+                c
+                for c in copied
+                if isinstance(c, dict)
+                and _is_int(c.get("messageId"))
+                and c.get("messageId") == block_mid
             ),
             None,
         )
-    elif body.get("messageId") == block.get("messageId"):
-        recorded = body.get("contentSha256")
+        if copy is None:
+            return False, "the event line is about another message"
+        recorded = copy.get("contentSha256")
     else:
-        return False, "the event line is about another message"
-    if recorded != block.get("contentSha256") or sha256_text(content) != recorded:
+        body_mid = body.get("messageId")
+        if not (_is_int(body_mid) and _is_int(block_mid) and body_mid == block_mid):
+            return False, "the event line is about another message"
+        recorded = body.get("contentSha256")
+    if (
+        not isinstance(recorded, str)
+        or not _HEX64.match(recorded)
+        or recorded != block.get("contentSha256")
+        or not isinstance(content, str)
+        or sha256_text(content) != recorded
+    ):
         return False, "the words do not match the digest the chain recorded"
-    proof = P.proof_from_dict(block["proof"])
-    if proof.leaf != P.hash_leaf(bytes.fromhex(block["event"])):
-        return False, "the proof is for another event"
-    if not P.verify_proof(proof):
-        return False, "the proof does not lead to its root"
+    try:
+        proof = P.proof_from_dict(block["proof"])
+        if proof.leaf != P.hash_leaf(bytes.fromhex(event)):
+            return False, "the proof is for another event"
+        if not P.verify_proof(proof):
+            return False, "the proof does not lead to its root"
+    except (KeyError, TypeError, ValueError):
+        return False, "the chain block is malformed"
     if root is not None and proof.root.hex() != root:
         return False, "the proof leads to another root"
     return True, "verified"

@@ -87,11 +87,50 @@ def answer_tokens():
     return max(0, _env_int("OPENCOMPLETION_ANSWER_TOKENS", DEFAULT_ANSWER_TOKENS))
 
 
+# Fixed character estimate for a base64 image data URL (~1,500 tokens at 3
+# chars/token), so vision prompts are sized by image tokens rather than the
+# megabytes of base64 text.
+IMAGE_ESTIMATE_CHARS = 4500
+
+
+def prompt_size(messages, tools=None):
+    """Character estimate of a prompt's messages & tool schemas as sent.
+    Base64 image data URLs (`type: "image_url"` with `url: "data:..."`)
+    contribute IMAGE_ESTIMATE_CHARS each instead of `len(base64_url)`."""
+    image_parts = 0
+    sized_messages = None
+    for idx, msg in enumerate(messages or []):
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, list):
+            continue
+        new_parts = None
+        for p_idx, part in enumerate(content):
+            if (
+                isinstance(part, dict)
+                and part.get("type") == "image_url"
+                and isinstance(part.get("image_url"), dict)
+                and isinstance(part["image_url"].get("url"), str)
+                and part["image_url"]["url"].startswith("data:")
+            ):
+                if new_parts is None:
+                    new_parts = list(content)
+                new_parts[p_idx] = {"type": "image_url"}
+                image_parts += 1
+        if new_parts is not None:
+            if sized_messages is None:
+                sized_messages = list(messages)
+            sized_messages[idx] = dict(msg, content=new_parts)
+    msgs = sized_messages if sized_messages is not None else (messages or [])
+    return (
+        len(json.dumps(msgs, ensure_ascii=False))
+        + image_parts * IMAGE_ESTIMATE_CHARS
+        + len(json.dumps(tools or [], ensure_ascii=False))
+    )
+
+
 def prompt_chars(kwargs):
     """How long an ask's prompt is: its messages & tool schemas as sent."""
-    return len(json.dumps(kwargs.get("messages") or [], ensure_ascii=False)) + len(
-        json.dumps(kwargs.get("tools") or [], ensure_ascii=False)
-    )
+    return prompt_size(kwargs.get("messages"), kwargs.get("tools"))
 
 
 def shrink_history(kwargs):

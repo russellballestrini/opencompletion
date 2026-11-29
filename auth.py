@@ -2,14 +2,17 @@
 
 import hashlib
 import os
+import re
 import secrets
 import smtplib
 import socket
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from functools import wraps
+from urllib.parse import urlparse
 
-from flask import session, jsonify, request
+from flask import session, jsonify
+from sqlalchemy.exc import IntegrityError
 from models import db, Room, User, OTPToken, utcnow
 
 
@@ -43,6 +46,69 @@ def generate_otp():
     return "".join(secrets.choice("0123456789") for _ in range(6))
 
 
+_DOMAIN_RE = re.compile(r"^[a-zA-Z0-9.-]+$")
+
+
+def _valid_sender_domain(candidate):
+    if not isinstance(candidate, str):
+        return None
+    domain = candidate.strip().rstrip(".")
+    if (
+        not domain
+        or len(domain) > 253
+        or not _DOMAIN_RE.fullmatch(domain)
+        or domain.startswith(".")
+        or ".." in domain
+    ):
+        return None
+    return domain
+
+
+def get_default_from_email(smtp_user=None):
+    """Derive a default sender address from OPENCOMPLETION_PUBLIC_URL or the
+    system hostname (never raw request.host)."""
+    public_url = (os.environ.get("OPENCOMPLETION_PUBLIC_URL") or "").strip()
+    if public_url:
+        domain = _valid_sender_domain(urlparse(public_url).hostname)
+        if domain and domain not in ("localhost", "127.0.0.1"):
+            return f"noreply@{domain}"
+
+    try:
+        domain = _valid_sender_domain(socket.getfqdn())
+        if domain and domain not in ("localhost", "127.0.0.1"):
+            return f"noreply@{domain}"
+    except Exception:
+        pass
+
+    return smtp_user or "noreply@localhost"
+
+
+def is_reserved_display_name(name):
+    """True when `name` is reserved for system/model turns (`system`, a
+    configured model id, or an allowed Bedrock model id)."""
+    if not isinstance(name, str):
+        return False
+    stripped = name.strip()
+    lowered = stripped.lower()
+    if not lowered:
+        return False
+    if lowered == "system":
+        return True
+    from routes import DEPS
+
+    system_users = DEPS.get("system_users") or []
+    if lowered in {str(n).lower() for n in system_users}:
+        return True
+    import bedrock
+
+    if bedrock.allowed(stripped):
+        return True
+    named = os.environ.get("OPENCOMPLETION_BEDROCK_MODELS", "")
+    if lowered in {m.strip().lower() for m in named.split(",") if m.strip()}:
+        return True
+    return False
+
+
 def send_otp_email(email, otp_code):
     """Send OTP code to user's email via SMTP
 
@@ -67,36 +133,9 @@ def send_otp_email(email, otp_code):
     smtp_user = os.environ.get("SMTP_USER")
     smtp_password = os.environ.get("SMTP_PASSWORD")
 
-    # Auto-detect sender email domain from request or hostname
-    def get_default_from_email():
-        # Try to get domain from Flask request context
-        try:
-            host = request.host
-            # Skip localhost/127.0.0.1
-            if (
-                host
-                and not host.startswith("localhost")
-                and not host.startswith("127.0.0.1")
-            ):
-                # Remove port if present
-                domain = host.split(":")[0]
-                return f"noreply@{domain}"
-        except RuntimeError:
-            # No request context available
-            pass
-
-        # Fall back to system hostname
-        try:
-            hostname = socket.getfqdn()
-            if hostname and hostname != "localhost":
-                return f"noreply@{hostname}"
-        except Exception:
-            pass
-
-        # Final fallback
-        return smtp_user or "noreply@opencompletion.local"
-
-    from_email = os.environ.get("SMTP_FROM_EMAIL", get_default_from_email())
+    from_email = (os.environ.get("SMTP_FROM_EMAIL") or "").strip()
+    if not from_email:
+        from_email = get_default_from_email(smtp_user)
     from_name = os.environ.get("SMTP_FROM_NAME", "OpenCompletion")
 
     # Create message
@@ -276,8 +315,13 @@ def get_or_create_user(email):
 
 def create_user(email, display_name):
     """Create a new user with email and display name"""
-    # Check if display name is already taken
-    existing_user = User.query.filter_by(display_name=display_name).first()
+    if is_reserved_display_name(display_name):
+        return None, "Display name is reserved"
+
+    # Check if display name is already taken (case-insensitive)
+    existing_user = User.query.filter(
+        db.func.lower(User.display_name) == display_name.lower()
+    ).first()
     if existing_user:
         return None, "Display name already taken"
 
@@ -288,7 +332,11 @@ def create_user(email, display_name):
 
     user = User(email=email, display_name=display_name)
     db.session.add(user)
-    db.session.commit()
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return None, "Display name or email already taken"
 
     return user, None
 
@@ -365,6 +413,9 @@ def login_user(user):
 
     claim_guest_rooms(user)
     session.pop(GUEST_KEY, None)
+    session.pop("pending_email", None)
+    session.pop("pending_email_at", None)
+    session.pop("code_jobs", None)
 
     # Update last login
     user.last_login = utcnow()
@@ -376,6 +427,9 @@ def logout_user():
     session.pop("user_id", None)
     session.pop("user_email", None)
     session.pop("display_name", None)
+    session.pop("pending_email", None)
+    session.pop("pending_email_at", None)
+    session.pop("code_jobs", None)
 
 
 def get_current_user():

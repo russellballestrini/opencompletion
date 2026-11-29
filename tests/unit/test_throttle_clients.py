@@ -11,5 +11,5 @@ def test_an_ipv6_client_is_its_slash_64():
 
 def test_other_addresses_are_counted_as_given():
     assert throttle.one_client("203.0.113.7") == "203.0.113.7"
-    assert throttle.one_client("::ffff:203.0.113.7") == "::ffff:203.0.113.7"
+    assert throttle.one_client("::ffff:203.0.113.7") == "203.0.113.7"
     assert throttle.one_client("unknown") == "unknown"

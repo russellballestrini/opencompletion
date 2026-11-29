@@ -91,9 +91,17 @@ function sendActivityAnswer(text) {
 }
 
 socket.on("activity_choices", (data) => {
-    const messages = document.querySelectorAll('#chat [id^="message-"]');
-    const question = messages[messages.length - 1];
-    if (!question || !(data.choices || []).length) return;
+    if (!data || !(data.choices || []).length) return;
+    let question = data.message_id != null ? document.getElementById("message-" + data.message_id) : null;
+    if (!question) {
+        const systemMessages = [...document.querySelectorAll('#chat .message-wrapper[id^="message-"]')]
+            .filter((el) => /^message-\d+$/.test(el.id) && (
+                el.dataset.username === "System"
+                || (el.querySelector(".message-content strong") || {}).textContent === "System:"
+            ));
+        question = systemMessages[systemMessages.length - 1];
+    }
+    if (!question) return;
     clearActivityChoices();
     const row = document.createElement("div");
     row.className = "followups activity-choices";
@@ -140,10 +148,12 @@ socket.on("chat_message", (data) => {
     if (!data || data.username !== "System") clearActivityChoices();
 });
 
+// Request current activity status whenever we join (initial join & reconnect)
+socket.on("joined", () => {
+    socket.emit("get_activity_status", {"room_name": room_name});
+});
+
 // Load activities on page load
 document.addEventListener('DOMContentLoaded', () => {
     refreshActivityList(true);
-    
-    // Request current activity status
-    socket.emit("get_activity_status", {"room_name": room_name});
 });

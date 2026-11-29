@@ -106,6 +106,7 @@ export MODEL_API_KEY_1="your-api-key"
 #export OPENCOMPLETION_BRAND="OpenCompletion" # the name atop every page
 #export OPENCOMPLETION_PUBLIC_URL=            # how the world reaches us, e.g. https://demo.opencompletion.com
 #export OPENCOMPLETION_PROXY_HOPS=1           # proxies in front of us (Caddy = 1); 0 = socket address
+#export OPENCOMPLETION_TRUSTED_PROXIES=       # comma-separated proxy IPs/CIDRs trusted for X-Forwarded-For (unset = loopback; * = any)
 #export SECRET_KEY=                           # unset: a random key kept in instance/secret_key
 #export SQLALCHEMY_DATABASE_URI=            # unset: SQLite at instance/chat.db
 #export OPENCOMPLETION_AUTO_MIGRATE=on        # off = migrate by hand (make upgrade-db)
@@ -127,6 +128,7 @@ export MODEL_API_KEY_1="your-api-key"
 #export OPENCOMPLETION_OTP_CONSOLE=           # on/off: print a sign-in code no mail server took; unset = off when OPENCOMPLETION_PUBLIC_URL is https
 #export OPENCOMPLETION_ROOM_LIMIT=30/600      # new rooms per address per seconds; 0 = off
 #export OPENCOMPLETION_CODE_LIMIT=30/600      # code runs (the play button; fix-code & artifact names too) per address per seconds; 0 = off
+#export OPENCOMPLETION_CODE_JOB_LIMIT=120/600 # code job status/cancel polls per address per seconds; 0 = off (also off when CODE_LIMIT=0)
 #export OPENCOMPLETION_SPEECH_LIMIT=60/600    # read-aloud requests (/speech/audio) per address per seconds; 0 = off
 #export OPENCOMPLETION_SEARCH_LIMIT=60/600    # message searches (/browse?q=) per address per seconds; 0 = off
 #export OPENCOMPLETION_DELETED_RETENTION_HOURS=24   # how long a deleted message can be restored

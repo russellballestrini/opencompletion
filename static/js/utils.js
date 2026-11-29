@@ -214,8 +214,11 @@ async function createChatRoom(words, isPrivate) {
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({name, is_private: Boolean(isPrivate)}),
         });
-        const data = await response.json();
-        if (response.ok) return data.room;
+        const data = await response.json().catch(() => ({}));
+        if (response.ok) {
+            if (!data.room) throw new Error('Could not start a chat');
+            return data.room;
+        }
         if (data.error !== 'Room name already exists') throw new Error(data.error || 'Could not start a chat');
     }
     throw new Error('Could not find a free room name. Please try again.');
@@ -225,6 +228,19 @@ async function createChatRoom(words, isPrivate) {
 // Activities page its `/activity <path>` command the same way): kept in
 // sessionStorage (this tab only) & sent once that room's page has joined.
 const PENDING_MESSAGE_KEY = 'pendingMessage';
+
+// False when this browser will not let us write to sessionStorage at all
+// (storage blocked or full): checked before creating a room or uploading files.
+function canKeepPendingMessage() {
+    try {
+        const probe = PENDING_MESSAGE_KEY + ':probe';
+        sessionStorage.setItem(probe, '1');
+        sessionStorage.removeItem(probe);
+        return true;
+    } catch (e) {
+        return false;
+    }
+}
 
 // False when this browser would not keep it (storage blocked or full).
 function keepPendingMessage(room, message, model) {
@@ -328,24 +344,37 @@ function fillVoiceSelect(select, voicesData) {
     select.hidden = values.length === 0;
 }
 
+function hasAvailableVoices(voicesData) {
+    return Array.isArray(voicesData && voicesData.data)
+        && voicesData.data.some(m => Array.isArray(m && m.voices) && m.voices.length > 0);
+}
+
 function loadVoices(select) {
     if (!select) return;
     try {
         const cached = localStorage.getItem('voicesList');
         const until = parseInt(localStorage.getItem('voicesListExpiration'));
         if (cached && until && Date.now() < until) {
-            fillVoiceSelect(select, JSON.parse(cached));
-            return;
+            const parsed = JSON.parse(cached);
+            if (hasAvailableVoices(parsed)) {
+                fillVoiceSelect(select, parsed);
+                return;
+            }
         }
     } catch (e) {}
     fetch('/speech/voices')
-        .then(response => response.json())
+        .then(response => {
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            return response.json();
+        })
         .then(voicesData => {
             fillVoiceSelect(select, voicesData);
-            try {
-                localStorage.setItem('voicesList', JSON.stringify(voicesData));
-                localStorage.setItem('voicesListExpiration', Date.now() + VOICES_CACHE_MS);
-            } catch (e) {}
+            if (hasAvailableVoices(voicesData)) {
+                try {
+                    localStorage.setItem('voicesList', JSON.stringify(voicesData));
+                    localStorage.setItem('voicesListExpiration', Date.now() + VOICES_CACHE_MS);
+                } catch (e) {}
+            }
         })
         .catch(() => {
             // No voices (speech down): the picker stays out of sight
@@ -439,8 +468,16 @@ function askDialog({title, body, label, value, confirmLabel, danger}) {
             answer(true);
         });
         // The dialog has no padding: a click on it itself is its backdrop.
+        // Only dismiss when the press itself started on the backdrop (so dragging
+        // text selection out of an input never closes the dialog).
+        let backdropDown = true;
+        const markDown = event => { backdropDown = event.target === dialog; };
+        dialog.addEventListener('pointerdown', markDown);
+        dialog.addEventListener('mousedown', markDown);
         dialog.addEventListener('click', event => {
-            if (event.target === dialog) answer(false);
+            const ok = backdropDown;
+            backdropDown = true;
+            if (event.target === dialog && ok) answer(false);
         });
         // Escape: the browser cancels, then closes; either way it is a no.
         dialog.addEventListener('cancel', () => queueMicrotask(() => answer(false)));

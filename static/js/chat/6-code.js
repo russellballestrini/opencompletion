@@ -143,6 +143,11 @@ async function executeCodeBlock(code, blockElement, playButton) {
         delete blockElement.dataset.autoExecAttempt; // Clean up after use
     }
 
+    // Revoke any video blob URLs inside previous results before replacing
+    resultsContainer.querySelectorAll('.artifact-viewer[data-blob-url]').forEach((viewer) => {
+        URL.revokeObjectURL(viewer.dataset.blobUrl);
+        delete viewer.dataset.blobUrl;
+    });
     // Clear previous results
     resultsContainer.innerHTML = '<div style="color: var(--text-muted);">Executing code...</div>';
 
@@ -636,6 +641,10 @@ async function viewArtifact(artifact, artifactItem, isImage, isVideo) {
         // Check if already viewing
         const existingViewer = artifactItem.querySelector('.artifact-viewer');
         if (existingViewer) {
+            if (existingViewer.dataset.blobUrl) {
+                URL.revokeObjectURL(existingViewer.dataset.blobUrl);
+                delete existingViewer.dataset.blobUrl;
+            }
             existingViewer.remove();
             return;
         }
@@ -675,6 +684,7 @@ async function viewArtifact(artifact, artifactItem, isImage, isVideo) {
             }
             const blob = new Blob([bytes], { type: mimeType });
             const blobUrl = URL.createObjectURL(blob);
+            viewerDiv.dataset.blobUrl = blobUrl;
 
             const video = document.createElement('video');
             video.src = blobUrl;
@@ -685,7 +695,10 @@ async function viewArtifact(artifact, artifactItem, isImage, isVideo) {
             video.onerror = () => {
                 viewerDiv.textContent = 'Failed to load video';
                 viewerDiv.style.color = 'var(--text-error)';
-                URL.revokeObjectURL(blobUrl);
+                if (viewerDiv.dataset.blobUrl) {
+                    URL.revokeObjectURL(viewerDiv.dataset.blobUrl);
+                    delete viewerDiv.dataset.blobUrl;
+                }
             };
             viewerDiv.appendChild(video);
         } else {

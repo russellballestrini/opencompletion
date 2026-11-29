@@ -78,7 +78,7 @@ class TestGuardedAI(unittest.TestCase):
         mock_client.chat.completions.create.assert_called_once()
         call_args = mock_client.chat.completions.create.call_args[1]
         self.assertEqual(call_args["model"], "test-model")
-        self.assertEqual(call_args["max_tokens"], 5)
+        self.assertEqual(call_args["max_tokens"], 150)
         self.assertEqual(call_args["temperature"], 0)
 
         # Check message content

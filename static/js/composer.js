@@ -36,11 +36,18 @@ function keepDraft(textarea, place) {
     const key = 'draft:' + place;
     let sent = null;  // the text just sent: leaving now must not keep it
     let lastSent = null;  // {text, at}: what giveBack() may put back
+    let forgotten = false;  // cleared externally (e.g. signOut -> forgetDrafts)
     const save = () => {
+        if (forgotten) return;
         try {
             if (textarea.value.trim() && textarea.value !== sent) localStorage.setItem(key, textarea.value);
             else localStorage.removeItem(key);
         } catch (e) {}
+    };
+    const forget = () => {
+        forgotten = true;
+        sent = textarea.value;
+        lastSent = null;
     };
     try {
         const saved = localStorage.getItem(key);
@@ -49,7 +56,14 @@ function keepDraft(textarea, place) {
             textarea.dispatchEvent(new Event('input'));  // sizes the box
         }
     } catch (e) {}
-    textarea.addEventListener('input', () => { sent = null; save(); });
+    textarea.addEventListener('input', () => { sent = null; forgotten = false; save(); });
+    window.addEventListener('storage', event => {
+        if (event.storageArea && event.storageArea !== localStorage) return;
+        if (event.key === null || (event.key === key && event.newValue === null)) {
+            forget();
+        }
+    });
+    window.addEventListener('draftsforgotten', forget);
     window.addEventListener('pagehide', save);
     return {
         clear() {
@@ -63,6 +77,7 @@ function keepDraft(textarea, place) {
             lastSent = null;
             if (!last || !last.text.trim() || Date.now() - last.at > DRAFT_GIVE_BACK_MS) return false;
             if (textarea.value.trim()) return false;
+            forgotten = false;
             textarea.value = last.text;
             textarea.dispatchEvent(new Event('input'));  // sizes the box & keeps it as our draft
             return true;
@@ -76,6 +91,7 @@ function composerTools(form, textarea) {
     const attachButton = form.querySelector('[data-attach]');
     const micButton = form.querySelector('[data-mic]');
     const queued = [];
+    let uploading = false;
 
     const chips = document.createElement('ul');
     chips.className = 'composer-files';
@@ -100,8 +116,13 @@ function composerTools(form, textarea) {
             const remove = document.createElement('button');
             remove.type = 'button';
             remove.textContent = '×';
+            remove.disabled = uploading;
             remove.setAttribute('aria-label', `Remove ${file.name}`);
-            remove.onclick = () => { queued.splice(index, 1); render(); };
+            remove.onclick = () => {
+                if (uploading) return;
+                queued.splice(index, 1);
+                render();
+            };
             chip.append(label, remove);
             chips.appendChild(chip);
         });
@@ -109,6 +130,7 @@ function composerTools(form, textarea) {
     }
 
     function add(files) {
+        if (uploading) return;
         const refused = [];
         [...files].forEach(file => {
             if (file.size > maxBytes) refused.push(file.name);
@@ -120,7 +142,7 @@ function composerTools(form, textarea) {
             : '');
     }
 
-    attachButton.addEventListener('click', () => fileInput.click());
+    attachButton.addEventListener('click', () => { if (!uploading) fileInput.click(); });
     fileInput.addEventListener('change', () => { add(fileInput.files); fileInput.value = ''; });
     form.addEventListener('dragover', event => { event.preventDefault(); form.classList.add('composer-drop'); });
     form.addEventListener('dragleave', () => form.classList.remove('composer-drop'));
@@ -140,33 +162,42 @@ function composerTools(form, textarea) {
     // Upload every queued file to `roomName`; resolves to the markdown that
     // links them, or rejects with a message (nothing is sent then).
     async function uploadAll(roomName) {
-        const links = [];
-        for (const file of queued) {
-            say(`Uploading ${file.name}…`);
-            const body = new FormData();
-            body.append('file', file, file.name);
-            let response;
-            try {
-                response = await fetch(`/api/rooms/${encodeURIComponent(roomName)}/attachments`, {method: 'POST', body});
-            } catch (error) {
-                say('');
-                throw new Error(`Network error: ${file.name} was not uploaded, so nothing was sent.`);
-            }
-            const data = await response.json().catch(() => ({}));
-            if (!response.ok) {
-                say('');
-                throw new Error(`${file.name}: ${data.error || 'upload failed'} Nothing was sent.`);
-            }
-            links.push(attachmentMarkdown(data));
-        }
-        queued.length = 0;
+        if (uploading) throw new Error('Files are already uploading.');
+        uploading = true;
         render();
-        say('');
-        return links.join('\n\n');
+        const batch = queued.slice();
+        const links = [];
+        try {
+            for (const file of batch) {
+                say(`Uploading ${file.name}…`);
+                const body = new FormData();
+                body.append('file', file, file.name);
+                let response;
+                try {
+                    response = await fetch(`/api/rooms/${encodeURIComponent(roomName)}/attachments`, {method: 'POST', body});
+                } catch (error) {
+                    say('');
+                    throw new Error(`Network error: ${file.name} was not uploaded, so nothing was sent.`);
+                }
+                const data = await response.json().catch(() => ({}));
+                if (!response.ok) {
+                    say('');
+                    throw new Error(`${file.name}: ${data.error || 'upload failed'} Nothing was sent.`);
+                }
+                links.push(attachmentMarkdown(data));
+            }
+            queued.length = 0;
+            say('');
+            return links.join('\n\n');
+        } finally {
+            uploading = false;
+            render();
+        }
     }
 
     // Voice: record until tapped again, then our server transcribes it.
     let recorder = null;
+    let starting = false;
     const canRecord = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
     micButton.hidden = !canRecord;
 
@@ -198,32 +229,57 @@ function composerTools(form, textarea) {
     }
 
     micButton.addEventListener('click', async () => {
+        if (starting) return;
         if (recorder) {
-            recorder.stop();
+            if (recorder.state === 'recording') recorder.stop();
             return;
         }
+        starting = true;
         let stream;
         try {
             stream = await navigator.mediaDevices.getUserMedia({audio: true});
         } catch (error) {
+            starting = false;
             say('Microphone blocked: allow it for this site to speak instead of typing.');
             return;
         }
         const parts = [];
-        recorder = new MediaRecorder(stream);
-        recorder.ondataavailable = event => { if (event.data.size) parts.push(event.data); };
-        recorder.onstop = () => {
+        let current = null;
+        let finished = false;
+        const cleanup = () => {
             stream.getTracks().forEach(track => track.stop());
             micButton.setAttribute('aria-pressed', 'false');
-            const blob = new Blob(parts, {type: recorder.mimeType});
-            recorder = null;
-            if (blob.size > maxBytes) say('That recording is too long; try a shorter one.');
-            else if (blob.size) transcribe(blob);
-            else say('');
+            if (recorder === current) recorder = null;
         };
-        recorder.start();
-        micButton.setAttribute('aria-pressed', 'true');
-        say('Listening… tap the mic again to stop.');
+        try {
+            current = new MediaRecorder(stream);
+            recorder = current;
+            current.ondataavailable = event => { if (event.data.size) parts.push(event.data); };
+            current.onerror = () => {
+                if (finished) return;
+                finished = true;
+                cleanup();
+                say('Voice recording failed. Please try again.');
+            };
+            current.onstop = () => {
+                if (finished) return;
+                finished = true;
+                const mimeType = current.mimeType;
+                cleanup();
+                const blob = new Blob(parts, {type: mimeType});
+                if (blob.size > maxBytes) say('That recording is too long; try a shorter one.');
+                else if (blob.size) transcribe(blob);
+                else say('');
+            };
+            current.start();
+            micButton.setAttribute('aria-pressed', 'true');
+            say('Listening… tap the mic again to stop.');
+        } catch (error) {
+            cleanup();
+            say('Voice recording could not start on this browser.');
+        } finally {
+            starting = false;
+        }
     });
 
     return {

@@ -77,8 +77,8 @@ def test_execute_returns_only_the_job_id(client, keys):
     assert "unsb-pk-test" not in response.get_data(as_text=True)
 
 
-def test_upstream_http_errors_keep_their_status_and_body(client, keys):
-    upstream = MagicMock(status_code=429, text="slow down")
+def test_upstream_http_errors_keep_their_status_and_hide_body(client, keys):
+    upstream = MagicMock(status_code=429, text="slow down internal-secret")
     error = requests.exceptions.HTTPError(response=upstream)
     with patch("un._make_request", side_effect=error):
         response = client.post(
@@ -86,7 +86,8 @@ def test_upstream_http_errors_keep_their_status_and_body(client, keys):
         )
     assert response.status_code == 429
     assert response.json["upstream_status"] == 429
-    assert response.json["upstream_body"] == "slow down"
+    assert "upstream_body" not in response.json
+    assert "slow down" not in response.get_data(as_text=True)
 
 
 def start_job(client, job_id="job-1"):

@@ -3,6 +3,15 @@
 // #auth-flow: "reload" (chat) or a same-site path to go to.
 
 let pendingEmail = '';
+let sendingOTP = false;
+let verifyingOTP = false;
+let claimingName = false;
+
+function setStepButtonsDisabled(stepId, disabled) {
+    document.querySelectorAll(`#auth-step-${stepId} button`).forEach(btn => {
+        btn.disabled = disabled;
+    });
+}
 
 function showAuthStep(step) {
     document.querySelectorAll('.auth-step').forEach(el => el.classList.remove('active'));
@@ -26,7 +35,7 @@ async function postAuth(url, body) {
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify(body)
     });
-    return [response, await response.json()];
+    return [response, await response.json().catch(() => ({}))];
 }
 
 function showSignedIn(user) {
@@ -35,12 +44,16 @@ function showSignedIn(user) {
 }
 
 async function sendOTP() {
+    if (sendingOTP) return;
     const email = document.getElementById('auth-email').value.trim();
     const errorEl = document.getElementById('auth-email-error');
     if (!email) {
         errorEl.textContent = 'Please enter your email';
         return;
     }
+    sendingOTP = true;
+    setStepButtonsDisabled('email', true);
+    errorEl.textContent = '';
     try {
         const [response, data] = await postAuth('/auth/send-otp', {email});
         if (!response.ok) {
@@ -62,16 +75,23 @@ async function sendOTP() {
         showAuthStep('otp');
     } catch (error) {
         errorEl.textContent = 'Network error. Please try again.';
+    } finally {
+        sendingOTP = false;
+        setStepButtonsDisabled('email', false);
     }
 }
 
 async function verifyOTP() {
+    if (verifyingOTP) return;
     const otpCode = document.getElementById('auth-otp').value.trim();
     const errorEl = document.getElementById('auth-otp-error');
     if (!otpCode) {
         errorEl.textContent = 'Please enter the code';
         return;
     }
+    verifyingOTP = true;
+    setStepButtonsDisabled('otp', true);
+    errorEl.textContent = '';
     try {
         const [response, data] = await postAuth('/auth/verify-otp', {email: pendingEmail, otp_code: otpCode});
         if (!response.ok) {
@@ -83,16 +103,23 @@ async function verifyOTP() {
         }
     } catch (error) {
         errorEl.textContent = 'Network error. Please try again.';
+    } finally {
+        verifyingOTP = false;
+        setStepButtonsDisabled('otp', false);
     }
 }
 
 async function claimName() {
+    if (claimingName) return;
     const displayName = document.getElementById('auth-display-name').value.trim();
     const errorEl = document.getElementById('auth-name-error');
     if (!displayName) {
         errorEl.textContent = 'Please enter a display name';
         return;
     }
+    claimingName = true;
+    setStepButtonsDisabled('name', true);
+    errorEl.textContent = '';
     try {
         const [response, data] = await postAuth('/auth/claim-name', {display_name: displayName});
         if (response.ok) {
@@ -102,6 +129,9 @@ async function claimName() {
         }
     } catch (error) {
         errorEl.textContent = 'Network error. Please try again.';
+    } finally {
+        claimingName = false;
+        setStepButtonsDisabled('name', false);
     }
 }
 

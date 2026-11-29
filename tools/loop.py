@@ -303,7 +303,9 @@ def parse_arguments(raw, name=None):
     arguments, repairs = toolcall_repair.repair_arguments(
         text, primary_key=primary, aliases=aliases
     )
-    return (arguments or None), repairs
+    if not arguments:
+        return None, []
+    return arguments, repairs
 
 
 def repair_marks(done):
@@ -366,13 +368,14 @@ def run_round(
     if resume:
         messages += list(resume.get("done") or [])
         first = int(resume.get("call_index") or 0)
+    checkpointed = bool(resume)
     for index, call in enumerate(calls):
         if index < first:
             continue
         log = []
         last = {}  # the newest vitals a long call reported
         arguments, repairs = parse_arguments(call["arguments"], call["name"])
-        if repairs:
+        if arguments is not None and repairs:
             print(f"[INFO] {call['name']} arguments repaired: {', '.join(repairs)}")
         label = label_for(call["name"], arguments or {})
         where = offered(context).get(call["name"])
@@ -455,7 +458,7 @@ def run_round(
                         summarized_upto=len(log), summarized_at=time.monotonic()
                     )
                     summarize(fresh)
-                if log or shaped:
+                if log or shaped or card:
                     notify(running_event())
 
             call_context = replace(context, progress=progress)
@@ -464,12 +467,14 @@ def run_round(
             if context.checkpoint:
                 # The run, plus where it sits in this round: the results of
                 # the calls before it, so a resumed round needn't redo them.
-                call_context = replace(
-                    call_context,
-                    checkpoint=lambda run_state, index=index: context.checkpoint(
+                def checkpoint_call(run_state, index=index):
+                    nonlocal checkpointed
+                    checkpointed = True
+                    context.checkpoint(
                         {"call_index": index, "done": messages[1:], "run": run_state}
-                    ),
-                )
+                    )
+
+                call_context = replace(call_context, checkpoint=checkpoint_call)
             result = run(call_context, call["name"], arguments)
             if cut_off and index == len(calls) - 1 and result.get("error"):
                 # The ask stopped at its limit while writing this, its last
@@ -485,14 +490,14 @@ def run_round(
                 # 2026-11-01).
                 summarize(closing_notes(result, log), final=True)
         done = {"tool": call["name"], "label": label, "where": where}
-        if repairs:
+        if arguments is None:
+            # What no repair could read, kept to mine the next repair from
+            done["unparsed"] = str(call["arguments"])[:2000]
+        elif repairs:
             done["repaired"] = repairs  # its arguments were mended (our save rate)
             # & what they were before, so `make harvest` can replay the
             # pair through a later repair (raw -> what it reads as now)
             done["repaired_from"] = str(call["arguments"])[:2000]
-        elif arguments is None:
-            # What no repair could read, kept to mine the next repair from
-            done["unparsed"] = str(call["arguments"])[:2000]
         shown = detail_of(call["name"], arguments or {}, result)
         if shown and arguments is not None and log:
             shown["log"] = log_text(log)  # kept with the reply, in its fold
@@ -523,6 +528,10 @@ def run_round(
                 "content": seen,
             }
         )
+        if checkpointed and context is not None and context.checkpoint:
+            context.checkpoint(
+                {"call_index": index + 1, "done": messages[1:], "run": None}
+            )
     return messages
 
 

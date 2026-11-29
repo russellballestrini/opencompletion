@@ -15,6 +15,8 @@ import os
 import re
 from urllib.parse import quote
 
+from sqlalchemy.exc import IntegrityError
+
 from models import Attachment, Blob, Room, db
 
 import chain
@@ -92,8 +94,33 @@ class SqliteBlobStore:
     def put(self, data):
         """Store `data` (once); return its SHA-256. The caller commits."""
         digest = hashlib.sha256(data).hexdigest()
-        if db.session.get(Blob, digest) is None:
-            db.session.add(Blob(sha256=digest, size=len(data), data=data))
+        if db.session.query(Blob.sha256).filter_by(sha256=digest).first() is not None:
+            return digest
+        dialect = db.session.get_bind().dialect.name
+        if dialect == "sqlite":
+            from sqlalchemy.dialects.sqlite import insert as dialect_insert
+
+            stmt = (
+                dialect_insert(Blob)
+                .values(sha256=digest, size=len(data), data=data)
+                .on_conflict_do_nothing(index_elements=["sha256"])
+            )
+            db.session.execute(stmt)
+        elif dialect == "postgresql":
+            from sqlalchemy.dialects.postgresql import insert as dialect_insert
+
+            stmt = (
+                dialect_insert(Blob)
+                .values(sha256=digest, size=len(data), data=data)
+                .on_conflict_do_nothing(index_elements=["sha256"])
+            )
+            db.session.execute(stmt)
+        else:
+            try:
+                with db.session.begin_nested():
+                    db.session.add(Blob(sha256=digest, size=len(data), data=data))
+            except IntegrityError:
+                pass
         return digest
 
     def get(self, digest):
@@ -261,9 +288,11 @@ def delete_room_attachments(room_id):
     }
     Attachment.query.filter_by(room_id=room_id).delete()
     db.session.flush()
-    for digest in digests:
-        if not Attachment.query.filter_by(sha256=digest).first():
-            Blob.query.filter_by(sha256=digest).delete()
+    if digests:
+        Blob.query.filter(
+            Blob.sha256.in_(digests),
+            ~db.exists().where(Attachment.sha256 == Blob.sha256),
+        ).delete(synchronize_session=False)
 
 
 def data_url(attachment):

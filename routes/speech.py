@@ -33,6 +33,7 @@ bp = Blueprint("speech", __name__)
 
 DEFAULT_SPEECH_ENDPOINT = "https://speech.ai.unturf.com/v1"
 VOICES_TTL_S = 60
+VOICES_FAIL_TTL_S = 20
 VOICES_TIMEOUT_S = 10
 # Connect fast, but give a long reply time to synthesize & stream.
 AUDIO_TIMEOUT_S = (5, 300)
@@ -140,12 +141,17 @@ def _voices_from_models(base_url, api_key):
 
 
 def _load_voices(verbose=False):
-    """Merged voices across endpoints, cached VOICES_TTL_S. None when no
-    endpoint answered. verbose (startup) prints what each endpoint lists,
+    """Merged voices across endpoints, cached VOICES_TTL_S (and briefly
+    negative-cached VOICES_FAIL_TTL_S when every endpoint fails). None when
+    no endpoint answered. verbose (startup) prints what each endpoint lists,
     like app.py's model loading."""
     cached = _voices_cache.get("at")
-    if not verbose and cached is not None and time.monotonic() - cached < VOICES_TTL_S:
-        return _voices_cache
+    if not verbose and cached is not None:
+        if _voices_cache.get("failed"):
+            if time.monotonic() - cached < VOICES_FAIL_TTL_S:
+                return None
+        elif time.monotonic() - cached < VOICES_TTL_S:
+            return _voices_cache
     data, routes = [], {}
     for base_url, api_key in speech_endpoints():
         try:
@@ -183,7 +189,10 @@ def _load_voices(verbose=False):
                 data.append(model)
             routes.setdefault(model_id, []).append((base_url, api_key))
     if not routes:
+        _voices_cache.clear()
+        _voices_cache.update(at=time.monotonic(), failed=True)
         return None
+    _voices_cache.clear()
     _voices_cache.update(at=time.monotonic(), data=data, routes=routes)
     return _voices_cache
 
@@ -370,6 +379,13 @@ def speech_transcribe():
     request.max_content_length = max_bytes() + 64 * 1024
     if (request.content_length or 0) > request.max_content_length:
         return too_long
+    retry_after = TRANSCRIBE_THROTTLE.hit(client_ip())
+    if retry_after:
+        response = jsonify(
+            {"error": "Too many recordings from your address; try again soon."}
+        )
+        response.headers["Retry-After"] = str(retry_after)
+        return response, 429
     try:
         upload = request.files.get("file")
     except RequestEntityTooLarge:
@@ -379,13 +395,6 @@ def speech_transcribe():
         return jsonify({"error": "No audio was recorded."}), 400
     if len(data) > max_bytes():
         return too_long
-    retry_after = TRANSCRIBE_THROTTLE.hit(client_ip())
-    if retry_after:
-        response = jsonify(
-            {"error": "Too many recordings from your address; try again soon."}
-        )
-        response.headers["Retry-After"] = str(retry_after)
-        return response, 429
 
     last_error = "no speech endpoint configured"
     for base_url, api_key in speech_endpoints():
@@ -409,8 +418,18 @@ def speech_transcribe():
             continue
         if answer.ok:
             try:
-                return jsonify({"text": (answer.json().get("text") or "").strip()})
-            except ValueError:
+                payload = answer.json()
+                if not isinstance(payload, dict):
+                    last_error = f"{base_url}: unexpected JSON"
+                    continue
+                text = payload.get("text")
+                if text is None:
+                    text = ""
+                elif not isinstance(text, str):
+                    last_error = f"{base_url}: unexpected text field"
+                    continue
+                return jsonify({"text": text.strip()})
+            except (ValueError, AttributeError, TypeError):
                 last_error = f"{base_url}: not JSON"
                 continue
         last_error = f"{base_url}: HTTP {answer.status_code}"

@@ -10,12 +10,15 @@ import auth
 import un
 from activity_utils import create_completion_skip_thinking, strip_reasoning
 from routes import DEPS
-from throttle import CODE_THROTTLE, too_many
+from throttle import CODE_JOB_THROTTLE, CODE_THROTTLE, too_many
 
 bp = Blueprint("code", __name__)
 
 # The most code (or stderr) one request may hand a model of ours.
 MODEL_INPUT_MAX = 60000
+# Bounds for direct /api/code/execute payloads.
+CODE_INPUT_MAX = 200000
+LANGUAGE_MAX = 40
 
 
 def model_input(*names):
@@ -43,6 +46,10 @@ def generate_artifact_name():
     Returns a 1-3 word filename with underscores based on what the code does.
     Respects ENABLE_CODE_GEN_FILENAMES environment variable (enabled by default).
     """
+    refused = code_exec_refused()
+    if refused:
+        return refused
+
     # Check if feature is enabled (default: true)
     enabled = os.environ.get("ENABLE_CODE_GEN_FILENAMES", "true").lower() == "true"
     if not enabled:
@@ -123,12 +130,11 @@ Examples:
 
 
 def _unsandbox_error_response(e, log_label):
-    """Turn an unsandbox SDK exception into an informative JSON error.
+    """Turn an unsandbox SDK exception into a safe JSON error.
 
-    Surfaces the real upstream HTTP status + body when available instead of a
-    flat 500, so failures are debuggable from the browser console and logs.
-    Never serializes credentials: public/secret keys live in request headers,
-    never in response bodies, so echoing the upstream body is safe.
+    Logs upstream HTTP status + body and raw exceptions server-side only;
+    returns generic error messages (and upstream HTTP status when available)
+    to clients so internal details never leak.
     """
     import traceback
 
@@ -141,9 +147,8 @@ def _unsandbox_error_response(e, log_label):
         return (
             jsonify(
                 {
-                    "error": "unsandbox upstream error",
+                    "error": "Code execution upstream error",
                     "upstream_status": status,
-                    "upstream_body": body,
                 }
             ),
             out_status,
@@ -151,7 +156,7 @@ def _unsandbox_error_response(e, log_label):
 
     print(f"{log_label}: {e}")
     traceback.print_exc()
-    return jsonify({"error": f"{log_label}: {e}"}), 500
+    return jsonify({"error": "Code execution service error"}), 500
 
 
 # Jobs a browser session started; status & cancel answer only for these.
@@ -199,13 +204,13 @@ def proxy_code_execute():
     Supports artifacts parameter for compiled binaries, images, etc.
     """
     try:
-        data = request.get_json(silent=True)
-        if not data:
-            return jsonify({"error": "Request body required"}), 400
-
         refused = code_exec_refused()
         if refused:
             return refused
+
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "A JSON object is required"}), 400
 
         # Check if credentials are configured
         public_key = os.environ.get("UNSANDBOX_PUBLIC_KEY")
@@ -213,12 +218,27 @@ def proxy_code_execute():
         if not public_key or not secret_key:
             return jsonify({"error": "Code execution not configured"}), 503
 
-        # Extract parameters from request
+        # Extract and validate parameters from request
         language = data.get("language")
         code = data.get("code")
 
-        if not language or not code:
+        if not isinstance(language, str) or not isinstance(code, str):
+            return jsonify({"error": "Language and code must be strings"}), 400
+        language = language.strip()
+        if not language or not code.strip():
             return jsonify({"error": "Language and code are required"}), 400
+        if len(language) > LANGUAGE_MAX:
+            return (
+                jsonify(
+                    {"error": f"Language must be at most {LANGUAGE_MAX} characters"}
+                ),
+                400,
+            )
+        if len(code) > CODE_INPUT_MAX:
+            return (
+                jsonify({"error": f"Code must be at most {CODE_INPUT_MAX} characters"}),
+                400,
+            )
 
         # Each run spends our unsandbox account.
         refused = too_many(CODE_THROTTLE, "code runs")
@@ -251,11 +271,19 @@ def proxy_code_execute():
 def proxy_job_status(job_id):
     """Proxy job status requests to unsandbox API using SDK."""
     try:
+        refused = code_exec_refused()
+        if refused:
+            return refused
+
         # Check if credentials are configured
         if not os.environ.get("UNSANDBOX_PUBLIC_KEY") or not os.environ.get(
             "UNSANDBOX_SECRET_KEY"
         ):
             return jsonify({"error": "Code execution not configured"}), 503
+
+        refused = too_many(CODE_JOB_THROTTLE, "code job checks")
+        if refused:
+            return refused
 
         # Only the session that started a job may read or cancel it; any
         # other id answers like an unknown one.
@@ -276,11 +304,19 @@ def proxy_job_status(job_id):
 def proxy_job_cancel(job_id):
     """Proxy job cancellation requests to unsandbox API using SDK."""
     try:
+        refused = code_exec_refused()
+        if refused:
+            return refused
+
         # Check if credentials are configured
         if not os.environ.get("UNSANDBOX_PUBLIC_KEY") or not os.environ.get(
             "UNSANDBOX_SECRET_KEY"
         ):
             return jsonify({"error": "Code execution not configured"}), 503
+
+        refused = too_many(CODE_JOB_THROTTLE, "code job checks")
+        if refused:
+            return refused
 
         # Only the session that started a job may read or cancel it; any
         # other id answers like an unknown one.
@@ -304,6 +340,10 @@ def fix_code():
     Accepts code, language, stderr, and attempt number.
     Returns fixed code block or error message.
     """
+    refused = code_exec_refused()
+    if refused:
+        return refused
+
     data, refused = model_input("code", "stderr", "language")
     if refused:
         return refused

@@ -157,12 +157,11 @@ def test_transcripts_carry_each_replys_tools(room, test_app):
 
 def test_a_dead_link_is_said_plainly(monkeypatch):
     async def fake(url):
-        web_fetch.crawler.LAST_FETCH_ERROR = {
+        return None, {
             "type": "http_error",
             "details": "HTTP 404",
             "status_code": 404,
         }
-        return None
 
     monkeypatch.setattr(web_fetch, "_fetch", fake)
     error = web_fetch.fetch_page("https://github.com/rockrms/Rock")["error"]
@@ -192,8 +191,7 @@ def test_a_bot_challenge_is_said_plainly(monkeypatch, failure):
     it met a challenge, never that the site 'refused us (HTTP 200)'."""
 
     async def fake(url):
-        web_fetch.crawler.LAST_FETCH_ERROR = dict(failure)
-        return None
+        return None, dict(failure)
 
     monkeypatch.setattr(web_fetch, "_fetch", fake)
     error = web_fetch.fetch_page("https://wiki.example.org/Removed_cards")["error"]

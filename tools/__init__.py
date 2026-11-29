@@ -329,18 +329,22 @@ def schema_for(name):
 
 def label_for(name, arguments):
     if name == "run_code":
-        label = arguments.get("language") or "code"
+        label = str(arguments.get("language") or "code")
         if arguments.get("os") == "freebsd":
             label += " on FreeBSD"
-        return str(label)[:200]
+        return label[:200]
     if arguments.get("task"):
         # A delegate's task is paragraphs; its line names it in a glance and
         # the whole task stays in the line's fold.
-        first = str(arguments["task"]).strip().splitlines()[0]
-        return first if len(first) <= 80 else first[:79].rstrip() + "…"
+        lines = str(arguments["task"]).strip().splitlines()
+        if lines:
+            first = lines[0]
+            return first if len(first) <= 80 else first[:79].rstrip() + "…"
     for key in ("query", "url", "command", "attachment", "path"):
         if arguments.get(key):
-            return str(arguments[key]).splitlines()[0][:200]
+            lines = str(arguments[key]).strip().splitlines()
+            if lines:
+                return lines[0][:200]
     return name
 
 

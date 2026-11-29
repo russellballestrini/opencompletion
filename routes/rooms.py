@@ -20,7 +20,7 @@ from flask import (
 
 import activity_gallery
 import auth
-from models import ActivityState, Message, Room, UserSession, db
+from models import ActivityState, Message, Room, Sandbox, UserSession, db
 from routes import DEPS
 from blob_store import copy_attachments, delete_room_attachments
 from throttle import Throttle, client_ip, too_many
@@ -329,7 +329,7 @@ def fork_conversation(source_room, up_to=None, rows=None, **origin):
     make_private = data.get("private") is True
 
     if room_access_denied(source_room, user):
-        return jsonify({"error": "Cannot fork someone else's solo chat"}), 403
+        return jsonify({"error": "Room not found"}), 404
     if make_private and not user:
         return (
             jsonify({"error": "Sign in to start a solo chat"}),
@@ -434,7 +434,7 @@ def fork_conversation(source_room, up_to=None, rows=None, **origin):
 def fork_room(room_id):
     """Fork a whole room (body: {"private": bool})."""
     source_room = db.session.get(Room, room_id)
-    if not source_room:
+    if not source_room or room_access_denied(source_room, auth.get_current_user()):
         return jsonify({"error": "Room not found"}), 404
     return fork_conversation(source_room)
 
@@ -585,7 +585,7 @@ def archive_room(room_id):
     user = auth.get_current_user()
     room = db.session.get(Room, room_id)
 
-    if not room:
+    if not room or room_access_denied(room, user):
         return jsonify({"error": "Room not found"}), 404
 
     if not auth.may_remove(room, user):
@@ -603,11 +603,16 @@ def delete_room(room_id):
     user = auth.get_current_user()
     room = db.session.get(Room, room_id)
 
-    if not room:
+    if not room or room_access_denied(room, user):
         return jsonify({"error": "Room not found"}), 404
 
     if not auth.may_remove(room, user):
         return jsonify({"error": "Only room owner can delete rooms"}), 403
+
+    # Ask any in-flight streaming replies in this room to stop.
+    stop_requests = DEPS.get("stop_requests")
+    if stop_requests is not None:
+        stop_requests.add(room.name)
 
     # Its chain outlives it (forensics): say who deleted it (an account, or
     # null for the guest browser that made it), & close it on a root, while
@@ -616,6 +621,9 @@ def delete_room(room_id):
         room.id, room.name, "room_deleted", deletedBy=user.id if user else None
     )
     chain.checkpoint(room.id)
+
+    # Detach child forks so deleting this room never breaks FK references.
+    Room.query.filter_by(forked_from_id=room.id).update({Room.forked_from_id: None})
 
     # Delete all messages in the room
     Message.query.filter_by(room_id=room.id).delete()
@@ -629,14 +637,38 @@ def delete_room(room_id):
     # Delete its files, & bytes no other room names
     delete_room_attachments(room.id)
 
-    # Destroy its sandbox (tools/sandbox.py), if it ever had one
-    from tools import sandbox as tool_sandbox
-
-    tool_sandbox.forget_room(room.id)
+    # Detach any sandbox row inside our DB transaction & revoke its proxy
+    # token immediately; remote destruction runs AFTER commit so no SQLite
+    # write lock is held across network I/O.
+    sandbox = Sandbox.query.filter_by(room_id=room.id).first()
+    sandbox_id = None
+    if sandbox is not None:
+        sandbox_id = sandbox.id
+        sandbox.room_id = None
+        if sandbox.state != "destroyed":
+            sandbox.state = "destroy_pending"
+        sandbox.token_sha256 = None
 
     # Delete the room
     db.session.delete(room)
     db.session.commit()
+
+    # Destroy its sandbox (tools/sandbox.py), if it ever had one.
+    from tools import sandbox as tool_sandbox
+
+    if sandbox_id is not None:
+        try:
+            tool_sandbox.forget_room(room_id, sandbox_id=sandbox_id)
+        except TypeError:
+            detached = db.session.get(Sandbox, sandbox_id)
+            if detached is not None:
+                if detached.state == "destroyed" or tool_sandbox.destroy(
+                    detached, "its chat was deleted"
+                ):
+                    db.session.delete(detached)
+                    db.session.commit()
+    else:
+        tool_sandbox.forget_room(room_id)
 
     return jsonify({"success": True})
 
@@ -715,7 +747,7 @@ def download_chat_history():
     if not room or room_access_denied(room, auth.get_current_user()):
         return jsonify({"error": "Room not found"}), 404
 
-    messages = Message.visible(room.id).all()
+    messages = Message.visible(room.id).order_by(Message.id).all()
 
     if not messages:
         return jsonify({"error": "No messages found"}), 404
@@ -773,7 +805,7 @@ def download_chat_history_md():
     if not room or room_access_denied(room, auth.get_current_user()):
         return jsonify({"error": "Room not found"}), 404
 
-    messages = Message.visible(room.id).all()
+    messages = Message.visible(room.id).order_by(Message.id).all()
 
     if not messages:
         return jsonify({"error": "No messages found"}), 404
@@ -867,6 +899,11 @@ SEARCH_WORD_MIN = 3
 SEARCH_MATCH_LIMIT = 200
 
 
+def _escape_like(text):
+    """Escape SQL LIKE wildcards so `_`, `%`, and `\\` match literally."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def search_messages(keywords, user=None):
     """Rank rooms by keyword hits in their messages.
 
@@ -905,7 +942,7 @@ def search_messages(keywords, user=None):
         .filter(
             db.or_(
                 *[
-                    Message.content.ilike(f"%{keyword}%")
+                    Message.content.ilike(f"%{_escape_like(keyword)}%", escape="\\")
                     for keyword in sanitized_keywords
                 ]
             )

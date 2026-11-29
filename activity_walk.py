@@ -71,7 +71,7 @@ TEMPLATE = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.S)
 
 # What a step's scripts & transitions read from metadata, & the literals
 # its scripts compare something to (`== "open"`, `in ("red", "blue")`).
-SCRIPT_KEYS = ("pre_script", "processing_script")
+SCRIPT_KEYS = ("pre_script", "processing_script", "post_script")
 METADATA_NAME = re.compile(r"""metadata(?:\.get\(\s*["']|\[\s*["']|\.)([A-Za-z_]\w*)""")
 NEVER_AN_ANSWER = {"get", "user_response", "language"}
 LITERAL = re.compile(r"""(["'])([^"'\n]{1,40})\1""")

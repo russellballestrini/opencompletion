@@ -83,6 +83,7 @@ let userHasScrolledUp = false;
 let currentAudio = null; // To keep track of the currently playing audio
 let currentQueuedAudio = null; // To keep track of currently playing queued TTS audio
 let currentQueuedMessageId = null; // messageId of the queued audio currently playing (for cleanup on delete)
+let currentQueuedCancel = null; // Cancel callback for the active queued TTS item (fetch or playback)
 let audioCache = {}; // Cache to store audio blobs
 
 // Auto-play TTS state

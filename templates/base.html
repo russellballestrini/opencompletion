@@ -49,7 +49,7 @@
     // Phones: the rooms sidebar & our controls open as drawers (openDrawer
     // & closeDrawer live in site.js, which also closes them on Escape).
     document.addEventListener('keydown', event => {
-        if (event.key === 'Escape') closeAuthModal();
+        if (event.key === 'Escape' && !document.querySelector('dialog[open]')) closeAuthModal();
     });
 
     // highlight.js follows our theme.

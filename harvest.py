@@ -163,10 +163,12 @@ def harvest(messages, events, live_chains, out_dir):
                 chained[key] -= 1  # a call is one row: its chain filed it
                 continue
             lanes[lane].append(dict(row, room_alive=True))
+    out_existed = os.path.exists(out_dir)
     repair_dir = os.path.join(out_dir, "repair")
     os.makedirs(repair_dir, mode=0o700, exist_ok=True)
-    for d in (out_dir, repair_dir):  # makedirs' mode is masked; say it outright
-        os.chmod(d, 0o700)
+    if not out_existed:
+        os.chmod(out_dir, 0o700)
+    os.chmod(repair_dir, 0o700)
     for lane, rows in lanes.items():
         _write_lane(os.path.join(repair_dir, lane + ".jsonl"), rows)
     salvaged, still = replay(lanes["unparsed"])

@@ -44,16 +44,19 @@ class Watch:
         """Take one tick's vitals & log; True when the run moved."""
         vitals = vitals if isinstance(vitals, dict) else {}
         moved = False
-        done = (vitals.get("plan") or {}).get("done")
+        plan = vitals.get("plan")
+        done = plan.get("done") if isinstance(plan, dict) else None
         if isinstance(done, int) and not isinstance(done, bool):
             if self.plan_done is not None and done > self.plan_done:
                 moved = True
             self.plan_done = max(done, self.plan_done or 0)
-        files = vitals.get("files") or {}
+        files = vitals.get("files")
         if isinstance(files, dict) and files:
+            changed = files.get("changed")
+            changed = changed if isinstance(changed, list) else []
             shape = (
                 files.get("count"),
-                tuple(sorted(map(str, files.get("changed") or []))),
+                tuple(sorted(map(str, changed))),
             )
             if shape != self.files and (self.files is not None or shape[0]):
                 moved = True

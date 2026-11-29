@@ -485,7 +485,7 @@ function summaryPlayButton(line) {
         button.textContent = "Play";
         button.title = "Read this summary aloud";
         button.dataset.noGlow = "1";  // the glow lights a reply, not a card
-        button.addEventListener("click", () => speakSummary(line));
+        button.onclick = () => speakSummary(line);
         line._say = button;
     }
     return line._say;
@@ -751,6 +751,7 @@ function toolKey(data) {
 }
 
 socket.on("tool_activity", (data) => {
+    if (typeof deletedMessageIds !== "undefined" && deletedMessageIds.has(String(data.id))) return;
     // The words before this line go on the page first (5-messages.js draws
     // chunks once a frame), so words & tools keep the order they came in.
     flushStreamNow();

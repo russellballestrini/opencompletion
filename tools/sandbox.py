@@ -134,6 +134,15 @@ def _finished(result):
     return shaped
 
 
+def _cmd_failed(result):
+    """True when a sandbox command timed out, errored, or exited non-zero."""
+    return (
+        result.get("status") not in ("completed", None)
+        or bool(result.get("error"))
+        or result.get("exit_code") not in (0, None)
+    )
+
+
 # How much of stderr's end an exit error quotes (the trail keeps 200 chars
 # of an error; the model gets stderr whole beside it).
 EXIT_ERROR_STDERR_CHARS = 160
@@ -399,6 +408,7 @@ def _recreate(sandbox, context):
     sandbox.state = "running"
     sandbox.token_sha256 = None
     sandbox.model = None
+    sandbox.delegate_session_id = None
     db.session.commit()
     _fresh[sandbox.id] = True
     return sandbox
@@ -478,11 +488,10 @@ def ready(context):
         sandbox = _create(context)
     elif sandbox.state == "destroyed":
         sandbox = _recreate(sandbox, context)
-    elif sandbox.state == "frozen":
-        # Our row says frozen; _wait_running asks unsandbox what it really
-        # is & wakes it only if it is asleep (not mid-upgrade).
-        sandbox.state = "running"
+    # _wait_running asks unsandbox what it really is & wakes it only if it
+    # is asleep (not mid-upgrade); mark running only after wake succeeds.
     _wait_running(sandbox.service_id)
+    sandbox.state = "running"
     sandbox.last_used_at = time.time()
     db.session.commit()
     return sandbox
@@ -496,19 +505,42 @@ def freeze_if_idle(sandbox_id, app=None):
         return
     with app.app_context():
         sandbox = db.session.get(Sandbox, sandbox_id)
-        if sandbox is None or sandbox.state != "running":
+        if sandbox is None or sandbox.state != "running" or sandbox.room_id is None:
             return
-        if time.time() - (sandbox.last_used_at or 0) < policy.sandbox_idle():
+        room_id = sandbox.room_id
+        delegate_lock = _locks.get((room_id, "delegate"))
+        if delegate_lock is not None and delegate_lock.locked():
+            return
+        turn_lock = _locks.setdefault((room_id, "turn"), BoundedSemaphore(1))
+        if not turn_lock.acquire(blocking=False):
             return
         try:
-            un.freeze_service(sandbox.service_id)
-        except Exception as e:  # noqa: BLE001 — try again on its next use
-            print(f"[WARN] could not freeze sandbox {sandbox.name}: {e}")
-            return
-        idle = time.time() - (sandbox.last_used_at or 0)
-        print(f"[INFO] froze sandbox {sandbox.name} after {idle:.0f}s idle")
-        sandbox.state = "frozen"
-        db.session.commit()
+            delegate_lock = _locks.get((room_id, "delegate"))
+            if delegate_lock is not None and delegate_lock.locked():
+                return
+            db.session.expire_all()
+            sandbox = db.session.get(Sandbox, sandbox_id)
+            if sandbox is None or sandbox.state != "running":
+                return
+            if time.time() - (sandbox.last_used_at or 0) < policy.sandbox_idle():
+                return
+            try:
+                un.freeze_service(sandbox.service_id)
+            except Exception as e:  # noqa: BLE001 — try again on its next use
+                print(f"[WARN] could not freeze sandbox {sandbox.name}: {e}")
+                return
+            db.session.expire_all()
+            sandbox = db.session.get(Sandbox, sandbox_id)
+            if sandbox is None or sandbox.state != "running":
+                return
+            idle = time.time() - (sandbox.last_used_at or 0)
+            if idle < policy.sandbox_idle():
+                return
+            print(f"[INFO] froze sandbox {sandbox.name} after {idle:.0f}s idle")
+            sandbox.state = "frozen"
+            db.session.commit()
+        finally:
+            turn_lock.release()
 
 
 def destroy(sandbox, why):
@@ -539,26 +571,37 @@ def destroy(sandbox, why):
     print(f"[INFO] destroyed sandbox {sandbox.name} {sandbox.service_id} ({why})")
     sandbox.state = "destroyed"
     sandbox.token_sha256 = None
+    sandbox.delegate_session_id = None
     db.session.commit()
     return True
 
 
-def forget_room(room_id):
+def forget_room(room_id, sandbox_id=None):
     """A chat is being deleted: destroy its sandbox & drop the row. One that
     won't destroy now (busy, a sudo-gated key, unsandbox down) is kept as
     destroy_pending, detached from the chat & its token dead, so the hourly
     sweep retries it: it used to be logged & forgotten, left running with
     nothing on our side that knew it existed (2026-10-31)."""
-    sandbox = Sandbox.query.filter_by(room_id=room_id).first()
-    if sandbox is None:
-        return
-    if sandbox.state == "destroyed" or destroy(sandbox, "its chat was deleted"):
-        db.session.delete(sandbox)
-    else:
-        sandbox.room_id = None
-        sandbox.state = "destroy_pending"
-        sandbox.token_sha256 = None
-    db.session.commit()
+    try:
+        sandbox = (
+            db.session.get(Sandbox, sandbox_id)
+            if sandbox_id is not None
+            else Sandbox.query.filter_by(room_id=room_id).first()
+        )
+        if sandbox is None:
+            return
+        if sandbox.state == "destroyed" or destroy(sandbox, "its chat was deleted"):
+            db.session.delete(sandbox)
+        else:
+            sandbox.room_id = None
+            sandbox.state = "destroy_pending"
+            sandbox.token_sha256 = None
+        db.session.commit()
+    finally:
+        for kind in ("turn", "delegate"):
+            lock = _locks.get((room_id, kind))
+            if lock is not None and not lock.locked():
+                _locks.pop((room_id, kind), None)
 
 
 def sweep(app=None):
@@ -698,17 +741,50 @@ def _write_file(context, path, content):
     path = str(path or "").strip()
     if not path:
         return {"error": "path required"}
-    encoded = base64.b64encode(str(content or "").encode()).decode()
+    raw_bytes = str(content or "").encode()
     quoted = shlex.quote(path)
-    command = (
-        f'mkdir -p "$(dirname {quoted})" && '
-        f"printf %s {shlex.quote(encoded)} | base64 -d > {quoted} && wc -c < {quoted}"
-    )
     sandbox = ready(context)
-    result = _finished(_execute(sandbox, command, policy.sandbox_timeout()))
-    if result.get("exit_code") == 0:
-        result = {"path": path, "bytes": int((result["stdout"] or "0").strip() or 0)}
-    return _with_fresh_note(sandbox, result)
+    timeout = policy.sandbox_timeout()
+    if len(raw_bytes) <= PUT_CHUNK_BYTES:
+        encoded = base64.b64encode(raw_bytes).decode()
+        command = (
+            f'mkdir -p "$(dirname {quoted})" && '
+            f"printf %s {shlex.quote(encoded)} | base64 -d > {quoted} && wc -c < {quoted}"
+        )
+        result = _finished(_execute(sandbox, command, timeout))
+        if result.get("exit_code") == 0 and not result.get("error"):
+            result = {
+                "path": path,
+                "bytes": int((result["stdout"] or "0").strip() or 0),
+            }
+        return _with_fresh_note(sandbox, result)
+    part = shlex.quote(path + ".part")
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    begun = _execute(sandbox, f'mkdir -p "$(dirname {quoted})" && : > {part}', timeout)
+    if _cmd_failed(begun):
+        return _with_fresh_note(
+            sandbox, _finished(begun) | {"error": f"could not write {path}"}
+        )
+    for start in range(0, len(raw_bytes), PUT_CHUNK_BYTES):
+        piece = base64.b64encode(raw_bytes[start : start + PUT_CHUNK_BYTES]).decode()
+        wrote = _execute(sandbox, f"printf %s {piece} | base64 -d >> {part}", timeout)
+        if _cmd_failed(wrote):
+            _execute(sandbox, f"rm -f {part}", timeout)
+            return _with_fresh_note(
+                sandbox, {"error": f"writing {path} stopped at byte {start}"}
+            )
+    placed = _execute(
+        sandbox,
+        f'test "$(sha256sum {part} | cut -d" " -f1)" = {digest} '
+        f"&& mv -f {part} {quoted} && echo __PLACED__ || "
+        f"{{ rm -f {part}; echo __MISMATCH__; }}",
+        timeout,
+    )
+    if _cmd_failed(placed) or "__PLACED__" not in str(placed.get("stdout") or ""):
+        return _with_fresh_note(
+            sandbox, {"error": f"{path} did not arrive whole; write it again"}
+        )
+    return _with_fresh_note(sandbox, {"path": path, "bytes": len(raw_bytes)})
 
 
 # A file leaves a sandbox as base64 on stdout, this many bytes a command,
@@ -834,12 +910,12 @@ def _put_attachment(context, link, path):
     sandbox = ready(context)
     timeout = policy.sandbox_timeout()
     begun = _execute(sandbox, f'mkdir -p "$(dirname {quoted})" && : > {part}', timeout)
-    if begun.get("exit_code") not in (0, None):
+    if _cmd_failed(begun):
         return _finished(begun) | {"error": f"could not write {path}"}
     for start in range(0, len(data), PUT_CHUNK_BYTES):
         piece = base64.b64encode(data[start : start + PUT_CHUNK_BYTES]).decode()
         wrote = _execute(sandbox, f"printf %s {piece} | base64 -d >> {part}", timeout)
-        if wrote.get("exit_code") not in (0, None):
+        if _cmd_failed(wrote):
             _execute(sandbox, f"rm -f {part}", timeout)
             return {"error": f"writing {path} stopped at byte {start}"}
     placed = _execute(
@@ -849,7 +925,7 @@ def _put_attachment(context, link, path):
         f"{{ rm -f {part}; echo __MISMATCH__; }}",
         timeout,
     )
-    if "__PLACED__" not in str(placed.get("stdout") or ""):
+    if _cmd_failed(placed) or "__PLACED__" not in str(placed.get("stdout") or ""):
         return {"error": f"{path} did not arrive whole; put it again"}
     return _with_fresh_note(
         sandbox,
@@ -890,13 +966,20 @@ def missing_linked_files(context, text):
     if sandbox is None or sandbox.state in ("destroyed", "destroy_pending"):
         return []
     targets = {("/root/" + p[2:] if p.startswith("~/") else p): p for p in paths}
-    probe = _execute(
-        sandbox,
-        "for p in "
-        + " ".join(shlex.quote(t) for t in targets)
-        + '; do [ -f "$p" ] || echo "$p"; done',
-        policy.sandbox_timeout(),
-    )
+
+    def check():
+        current = Sandbox.query.filter_by(room_id=context.room_id).first()
+        if current is None or current.state in ("destroyed", "destroy_pending"):
+            return {"status": "gone"}
+        return _execute(
+            current,
+            "for p in "
+            + " ".join(shlex.quote(t) for t in targets)
+            + '; do [ -f "$p" ] || echo "$p"; done',
+            policy.sandbox_timeout(),
+        )
+
+    probe = _in_turn(context, check, kind="turn")
     if probe.get("status") not in ("completed", None):
         return []  # could not look: never claim a file is missing
     gone = set(str(probe.get("stdout") or "").splitlines())
@@ -1061,7 +1144,14 @@ def delegate(context, task):
 def files_written(vitals, limit=20):
     """The files a delegate's run changed (its vitals), as full sandbox
     paths: uncloseai-cli works from /root, so "ago/x.py" is /root/ago/x.py."""
-    changed = ((vitals or {}).get("files") or {}).get("changed") or []
+    if not isinstance(vitals, dict):
+        return []
+    files = vitals.get("files")
+    if not isinstance(files, dict):
+        return []
+    changed = files.get("changed")
+    if not isinstance(changed, list):
+        return []
     paths = []
     for path in changed:
         path = str(path)
@@ -1122,9 +1212,18 @@ def _steer(sandbox, run_dir, session_id, note):
         # An uncloseai-cli without the steering inbox (an older image)
         # refuses the flag: the note is shown, not delivered.
         return NO_STEERING
-    if code not in (0, None):
-        # 3: no running agent matched; 4: empty note.
-        return (steered.get("stdout") or "refused").strip()[:120] or "refused"
+    if _cmd_failed(steered):
+        # 3: no running agent matched; 4: empty note; or timeout/error.
+        why = (
+            steered.get("error")
+            or steered.get("stdout")
+            or (
+                f"command {steered.get('status')}"
+                if steered.get("status") not in ("completed", None)
+                else "refused"
+            )
+        )
+        return str(why).strip()[:120] or "refused"
     return None
 
 
@@ -1233,9 +1332,10 @@ def _read_vitals(out):
         return None, out
     line, _, out = out.partition("\n")
     try:
-        return json.loads(line[len("__VITALS__ ") :]), out
+        parsed = json.loads(line[len("__VITALS__ ") :])
     except ValueError:
         return None, out
+    return (parsed if isinstance(parsed, dict) else None), out
 
 
 class _DelegateRun:
@@ -1251,6 +1351,7 @@ class _DelegateRun:
         self.deadline = None
         self.limit = None
         self.takes_notes = True
+        self.peek_offset = 0
 
     def begin(self, armed):
         """Find its sandbox & start it (or reattach): an error result, or
@@ -1299,6 +1400,9 @@ class _DelegateRun:
         if sandbox is None or sandbox.state in ("destroyed", "destroy_pending"):
             return {"error": "the sandbox this run was in is gone"}
         _wait_running(sandbox.service_id)
+        if sandbox.state != "running":
+            sandbox.state = "running"
+            db.session.commit()
         armed.update(sandbox_id=sandbox.id, token_sha256=resumed.get("token_sha256"))
         self.sandbox = sandbox
         self.model = self.context.model or sandbox.model
@@ -1324,6 +1428,8 @@ class _DelegateRun:
         """Start uncloseai-cli: an error result, or None once it runs."""
         self.session["resumed"] = bool(self.session["id"])
         self.session["launched_at"] = time.monotonic()
+        if not self.session.get("id"):
+            self.peek_offset = 0
         started = _execute(
             self.sandbox,
             _start_command(self.run_dir, self.model, self.task, self.session["id"]),
@@ -1425,6 +1531,10 @@ class _DelegateRun:
                     "The sandbox stopped mid-run; starting uncloseai-cli again."
                 )
             _wait_running(self.sandbox.service_id)
+            if self.watch.session_id:
+                self.session["id"] = self.watch.session_id
+            elif not self.session.get("id"):
+                self.peek_offset = 0
             return self.launch()
         # Lost again: say so rather than loop.
         return {
@@ -1523,6 +1633,9 @@ class _DelegateRun:
             self.card["oversight"] = verdict
             if verdict["decision"] == "stop":
                 self._kill()
+                if self.context.progress:
+                    self.card.pop("pulse", None)
+                    self.context.progress("", vitals=self.last_vitals, card=self.card)
                 return {
                     "status": "stopped",
                     "error": f"stopped by its overseer: {verdict['note']}",

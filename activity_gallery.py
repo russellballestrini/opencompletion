@@ -87,7 +87,19 @@ def _first_step(content):
 
 def _blocks(step):
     blocks = step.get("content_blocks")
-    return [str(b) for b in blocks] if isinstance(blocks, list) else []
+    if not isinstance(blocks, list):
+        return []
+    out = []
+    for b in blocks:
+        if isinstance(b, str):
+            out.append(b)
+        elif isinstance(b, dict):
+            if b.get("show_if"):
+                continue
+            text = b.get("text")
+            if isinstance(text, str):
+                out.append(text)
+    return out
 
 
 def _name_from(line):
@@ -182,15 +194,25 @@ def derive_kind(content):
         for step in steps or []:
             if not isinstance(step, dict):
                 continue
-            if step.get("processing_script") or step.get("pre_script"):
+            if (
+                step.get("processing_script")
+                or step.get("post_script")
+                or step.get("pre_script")
+                or step.get("random_buckets")
+            ):
                 return "game"
             transitions = step.get("transitions")
             for transition in (
                 transitions.values() if isinstance(transitions, dict) else []
             ):
-                if isinstance(transition, dict) and (
-                    "metadata_random" in transition
-                    or "metadata_tmp_random" in transition
+                if isinstance(transition, dict) and any(
+                    k in transition
+                    for k in (
+                        "metadata_random",
+                        "metadata_tmp_random",
+                        "metadata_weighted_random",
+                        "metadata_tmp_weighted_random",
+                    )
                 ):
                     return "game"
     return "lesson"
@@ -263,4 +285,4 @@ def local_paths(directory="research"):
         names = sorted(os.listdir(directory))
     except OSError:
         return []
-    return [f"{directory}/{n}" for n in names if n.endswith((".yaml", ".yml"))]
+    return [f"{directory}/{n}" for n in names if n.endswith(".yaml")]

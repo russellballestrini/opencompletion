@@ -196,7 +196,10 @@ class ActivityYAMLValidator:
 
             # Validate structure
             self._validate_structure(data)
-            if isinstance(data, dict) and not file_path.endswith("SPEC.yaml"):
+            if not isinstance(data, dict):
+                return False, self.errors, self.warnings
+
+            if not file_path.endswith("SPEC.yaml"):
                 # SPEC.yaml holds examples at its root, not an activity's keys.
                 self._validate_vocabulary(data)
 
@@ -534,12 +537,18 @@ class ActivityYAMLValidator:
                     )
 
         check(data, "activity", "Activity")
-        for section in data.get("sections") or []:
+        sections = data.get("sections")
+        if not isinstance(sections, list):
+            return
+        for section in sections:
             if not isinstance(section, dict):
                 continue
             section_id = section.get("section_id", "?")
             check(section, "section", f"Section {section_id}")
-            for step in section.get("steps") or []:
+            steps = section.get("steps")
+            if not isinstance(steps, list):
+                continue
+            for step in steps:
                 if not isinstance(step, dict):
                     continue
                 where = f"Section {section_id}, step {step.get('step_id', '?')}"
@@ -930,11 +939,12 @@ class ActivityYAMLValidator:
                         )
 
         # Validate other transition fields
-        if "run_processing_script" in transition:
-            if not isinstance(transition["run_processing_script"], bool):
-                self.errors.append(
-                    f"Section {section_id}, step {step_id}, bucket {bucket}: 'run_processing_script' must be boolean"
-                )
+        for script_flag in ("run_processing_script", "run_post_script"):
+            if script_flag in transition:
+                if not isinstance(transition[script_flag], bool):
+                    self.errors.append(
+                        f"Section {section_id}, step {step_id}, bucket {bucket}: '{script_flag}' must be boolean"
+                    )
 
         if "ai_feedback" in transition:
             ai_feedback = transition["ai_feedback"]
@@ -1104,9 +1114,11 @@ class ActivityYAMLValidator:
         if isinstance(obj, dict):
             for key, value in obj.items():
                 current_path = f"{path}.{key}"
-                if key in ["processing_script", "pre_script"] and isinstance(
-                    value, str
-                ):
+                if key in (
+                    "processing_script",
+                    "pre_script",
+                    "post_script",
+                ) and isinstance(value, str):
                     validator(value, current_path)
                 else:
                     self._find_and_validate_scripts(value, validator, current_path)
@@ -1145,60 +1157,28 @@ class ActivityYAMLValidator:
             if pattern in code:
                 self.warnings.append(f"{location}: {message}")
 
-        # Check for proper indentation in else blocks
-        for i, line in enumerate(lines):
-            stripped = line.strip()
-            if stripped == "else:":
-                # Check if the next non-empty line exists and is properly indented
-                next_line_idx = i + 1
-                while next_line_idx < len(lines) and not lines[next_line_idx].strip():
-                    next_line_idx += 1
-
-                if next_line_idx >= len(lines):
-                    self.errors.append(
-                        f"{location} line {i+1}: 'else:' block has no content"
-                    )
-                elif next_line_idx < len(lines):
-                    next_line = lines[next_line_idx]
-                    if not next_line.strip():
-                        continue  # Skip empty lines
-                    # Check if it's just a comment
-                    if next_line.strip().startswith("#") and next_line_idx + 1 < len(
-                        lines
-                    ):
-                        following_line_idx = next_line_idx + 1
-                        while (
-                            following_line_idx < len(lines)
-                            and not lines[following_line_idx].strip()
-                        ):
-                            following_line_idx += 1
-                        if following_line_idx >= len(lines) or lines[
-                            following_line_idx
-                        ].strip().startswith("#"):
-                            self.errors.append(
-                                f"{location} line {i+1}: 'else:' block contains only comments - add 'pass' statement"
-                            )
-
     def _validate_activity_rules(self, data: Dict[str, Any]):
         """Validate universal activity rules"""
-        if "sections" not in data:
+        if not isinstance(data, dict):
             return
-
-        sections = data["sections"]
+        sections = data.get("sections")
+        if not isinstance(sections, list):
+            return
 
         # Find truly terminal steps (last step of last section with no transitions)
         for section_idx, section in enumerate(sections):
-            if "steps" not in section:
+            if not isinstance(section, dict):
                 continue
-
-            steps = section["steps"]
-            if not steps:
+            steps = section.get("steps")
+            if not isinstance(steps, list) or not steps:
                 continue
 
             # Check if this is the last section
             is_last_section = section_idx == len(sections) - 1
 
             for step_idx, step in enumerate(steps):
+                if not isinstance(step, dict):
+                    continue
                 step_id = step.get("step_id", "unknown")
                 section_id = section.get("section_id", "unknown")
 
@@ -1211,10 +1191,11 @@ class ActivityYAMLValidator:
                 # 2. All its transitions explicitly end the activity (no next_section_and_step anywhere)
                 is_terminal = False
 
-                if "transitions" in step:
+                transitions = step.get("transitions")
+                if isinstance(transitions, dict):
                     # Check if any transition continues the flow
                     has_continuing_transition = False
-                    for transition in step["transitions"].values():
+                    for transition in transitions.values():
                         if (
                             isinstance(transition, dict)
                             and "next_section_and_step" in transition
@@ -1232,7 +1213,11 @@ class ActivityYAMLValidator:
                         and not has_continuing_transition
                     ):
                         is_terminal = True
-                elif is_last_section and is_last_step_in_section:
+                elif (
+                    "transitions" not in step
+                    and is_last_section
+                    and is_last_step_in_section
+                ):
                     # No transitions at all and it's the last step of the last section
                     is_terminal = True
 
@@ -1251,26 +1236,38 @@ class ActivityYAMLValidator:
         # Validate metadata_feedback_filter usage
         self._validate_metadata_filters(data)
 
-        # Validate pre_script usage
+        # Validate pre_script / post_script usage
         self._validate_pre_scripts(data)
 
     def _validate_metadata_filters(self, data: Dict[str, Any]):
         """Validate metadata_feedback_filter usage"""
-        if "sections" not in data:
+        if not isinstance(data, dict):
+            return
+        sections = data.get("sections")
+        if not isinstance(sections, list):
             return
 
-        for section in data["sections"]:
-            if "steps" not in section:
+        for section in sections:
+            if not isinstance(section, dict):
+                continue
+            steps = section.get("steps")
+            if not isinstance(steps, list):
                 continue
 
             section_id = section.get("section_id", "unknown")
-            for step in section["steps"]:
+            for step in steps:
+                if not isinstance(step, dict):
+                    continue
                 step_id = step.get("step_id", "unknown")
-                if "transitions" not in step:
+                transitions = step.get("transitions")
+                if not isinstance(transitions, dict):
                     continue
 
-                for bucket, transition in step["transitions"].items():
-                    if "metadata_feedback_filter" in transition:
+                for bucket, transition in transitions.items():
+                    if (
+                        isinstance(transition, dict)
+                        and "metadata_feedback_filter" in transition
+                    ):
                         # Check if step has feedback_tokens_for_ai or feedback_prompts
                         if (
                             "feedback_tokens_for_ai" not in step
@@ -1281,16 +1278,24 @@ class ActivityYAMLValidator:
                             )
 
     def _validate_pre_scripts(self, data: Dict[str, Any]):
-        """Validate pre_script usage"""
-        if "sections" not in data:
+        """Validate pre_script and post_script usage"""
+        if not isinstance(data, dict):
+            return
+        sections = data.get("sections")
+        if not isinstance(sections, list):
             return
 
-        for section in data["sections"]:
-            if "steps" not in section:
+        for section in sections:
+            if not isinstance(section, dict):
+                continue
+            steps = section.get("steps")
+            if not isinstance(steps, list):
                 continue
 
             section_id = section.get("section_id", "unknown")
-            for step in section["steps"]:
+            for step in steps:
+                if not isinstance(step, dict):
+                    continue
                 step_id = step.get("step_id", "unknown")
 
                 if "pre_script" in step:
@@ -1306,47 +1311,70 @@ class ActivityYAMLValidator:
                             f"Section {section_id}, step {step_id}: pre_script must be a string"
                         )
 
+                if "post_script" in step and not isinstance(step["post_script"], str):
+                    self.errors.append(
+                        f"Section {section_id}, step {step_id}: post_script must be a string"
+                    )
+
     def _validate_logic_flow(self, data: Dict[str, Any]):
         """Validate logical flow and transitions between steps"""
-        if "sections" not in data:
+        if not isinstance(data, dict):
+            return
+        sections = data.get("sections")
+        if not isinstance(sections, list):
             return
 
-        # Build a map of all available steps
+        # Build a map of all available steps and their sequential order
         all_steps = {}
-        for section in data["sections"]:
+        ordered_keys = []
+        for section in sections:
+            if not isinstance(section, dict):
+                continue
             section_id = section.get("section_id")
-            if not section_id or "steps" not in section:
+            steps = section.get("steps")
+            if not section_id or not isinstance(steps, list):
                 continue
 
-            for step in section["steps"]:
+            for step in steps:
+                if not isinstance(step, dict):
+                    continue
                 step_id = step.get("step_id")
                 if step_id:
-                    all_steps[f"{section_id}:{step_id}"] = step
+                    key = f"{section_id}:{step_id}"
+                    all_steps[key] = step
+                    ordered_keys.append(key)
 
         # Validate all transition targets
-        for section in data["sections"]:
+        for section in sections:
+            if not isinstance(section, dict):
+                continue
             section_id = section.get("section_id")
-            if not section_id or "steps" not in section:
+            steps = section.get("steps")
+            if not section_id or not isinstance(steps, list):
                 continue
 
-            for step in section["steps"]:
+            for step in steps:
+                if not isinstance(step, dict):
+                    continue
                 step_id = step.get("step_id")
                 own = step.get("next_section_and_step")
                 if step_id and "question" not in step and own:
-                    targets = (
-                        [own]
-                        if isinstance(own, str)
-                        else [b.get("goto") for b in own if isinstance(b, dict)]
-                    )
+                    if isinstance(own, str):
+                        targets = [own]
+                    elif isinstance(own, list):
+                        targets = [b.get("goto") for b in own if isinstance(b, dict)]
+                    else:
+                        targets = []
                     for target in targets:
                         if target and target not in all_steps:
                             self.errors.append(
                                 f"Section {section_id}, step {step_id}: Invalid next_section_and_step '{target}'"
                             )
-                if not step_id or "transitions" not in step:
+                transitions = step.get("transitions")
+                if not step_id or not isinstance(transitions, dict):
                     continue
 
-                for bucket, transition in step["transitions"].items():
+                for bucket, transition in transitions.items():
                     if (
                         isinstance(transition, dict)
                         and "next_section_and_step" in transition
@@ -1368,6 +1396,65 @@ class ActivityYAMLValidator:
                                         self.errors.append(
                                             f"Section {section_id}, step {step_id}: Invalid conditional navigation target '{goto_target}'"
                                         )
+
+        # Detect cycles among content-only steps (which have no question to
+        # pause on, so show_until_question would loop forever).
+        sequential_next = {
+            ordered_keys[i]: ordered_keys[i + 1] for i in range(len(ordered_keys) - 1)
+        }
+        content_edges = {}
+        for key, step in all_steps.items():
+            if "question" in step:
+                continue
+            own = step.get("next_section_and_step")
+            targets = []
+            if isinstance(own, str) and own:
+                if own in all_steps:
+                    targets.append(own)
+            elif isinstance(own, list):
+                has_else = False
+                for branch in own:
+                    if not isinstance(branch, dict):
+                        continue
+                    if "else" in branch:
+                        has_else = True
+                    goto = branch.get("goto")
+                    if isinstance(goto, str) and goto in all_steps:
+                        targets.append(goto)
+                if not has_else and key in sequential_next:
+                    targets.append(sequential_next[key])
+            elif key in sequential_next:
+                targets.append(sequential_next[key])
+            content_edges[key] = [
+                t for t in targets if t in all_steps and "question" not in all_steps[t]
+            ]
+
+        # 0 = unvisited, 1 = on current DFS path, 2 = finished
+        color = {}
+        path = []
+        reported = set()
+
+        def dfs(node):
+            color[node] = 1
+            path.append(node)
+            for nxt in content_edges.get(node, ()):
+                state = color.get(nxt, 0)
+                if state == 1:
+                    cycle = path[path.index(nxt) :] + [nxt]
+                    sig = tuple(sorted(cycle[:-1]))
+                    if sig not in reported:
+                        reported.add(sig)
+                        self.errors.append(
+                            f"Content-only step cycle detected: {' -> '.join(cycle)}"
+                        )
+                elif state == 0:
+                    dfs(nxt)
+            path.pop()
+            color[node] = 2
+
+        for node in content_edges:
+            if color.get(node, 0) == 0:
+                dfs(node)
 
 
 def main():

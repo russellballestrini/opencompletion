@@ -11,7 +11,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import classifier
 import activity_engine
 
-from activity_utils import create_completion_skip_thinking, strip_reasoning
+from activity_utils import (
+    create_completion_skip_thinking,
+    resolve_bucket,
+    strip_reasoning,
+)
 
 # Global model-client mapping
 MODEL_CLIENT_MAP = {}
@@ -178,20 +182,35 @@ def load_yaml_activity(file_path):
         return yaml.safe_load(file)
 
 
-# Categorize the user's response
-def categorize_response(question, response, buckets, tokens_for_ai, model="MODEL_1"):
+def _categorize_messages(question, response, buckets, tokens_for_ai):
     bucket_list = ", ".join([str(bucket) for bucket in buckets])
-    messages = [
-        {
-            "role": "system",
-            "content": f"{tokens_for_ai} Categorize the following response into one of the following buckets: {bucket_list}. Return ONLY a bucket label.",
-        },
-        {
-            "role": "user",
-            "content": f"Question: {question}\nResponse: {response}\n\nCategory:",
-        },
+    if "ANALYSIS:" in tokens_for_ai and "BUCKET:" in tokens_for_ai:
+        system_content = f"{tokens_for_ai}"
+        user_content = f"Question: {question}\nResponse: {response}"
+    else:
+        system_content = f"{tokens_for_ai} Categorize the following response into one of the following buckets: {bucket_list}. Return ONLY a bucket label."
+        user_content = f"Question: {question}\nResponse: {response}\n\nCategory:"
+    return [
+        {"role": "system", "content": system_content},
+        {"role": "user", "content": user_content},
     ]
 
+
+def _category_from_reply(full_response):
+    """Handle both ANALYSIS/BUCKET format and simple bucket response."""
+    if "BUCKET:" in full_response:
+        bucket_lines = [line for line in full_response.split("\n") if "BUCKET:" in line]
+        if bucket_lines:
+            return bucket_lines[0].split("BUCKET:")[1].strip().lower().replace(" ", "_")
+    elif "ANALYSIS:" in full_response:
+        lines = [line.strip() for line in full_response.split("\n") if line.strip()]
+        if lines:
+            return lines[-1].lower().replace(" ", "_")
+    return full_response.lower().replace(" ", "_")
+
+
+# Categorize the user's response
+def categorize_response(question, response, buckets, tokens_for_ai, model="MODEL_1"):
     # A classifier model (classifier.py) answers first when one is configured
     # & fails open onto the chat path below, exactly as activity.py does.
     if classifier.available():
@@ -199,8 +218,10 @@ def categorize_response(question, response, buckets, tokens_for_ai, model="MODEL
             return classifier.categorize(question, response, buckets, tokens_for_ai)[
                 "value"
             ]
-        except classifier.ClassifierError as exc:
+        except Exception as exc:  # noqa: BLE001
             print(f"classifier: {exc}; chat decides", file=sys.stderr)
+
+    messages = _categorize_messages(question, response, buckets, tokens_for_ai)
 
     try:
         client, model_name = get_openai_client_and_model(model)
@@ -208,14 +229,16 @@ def categorize_response(question, response, buckets, tokens_for_ai, model="MODEL
             client,
             model=model_name,
             messages=messages,
-            max_tokens=5,
+            max_tokens=150,
             temperature=0,
         )
-        category = (
-            strip_reasoning(completion.choices[0].message.content.strip())
-            .lower()
-            .replace(" ", "_")
-        )
+        full_response = strip_reasoning(completion.choices[0].message.content.strip())
+        category = _category_from_reply(full_response)
+        resolved = resolve_bucket(category, buckets)
+        if resolved is not None:
+            category = (
+                resolved["bucket_name"] if isinstance(resolved, dict) else resolved
+            )
         return category
     except Exception as e:
         return f"Error: {e}"
@@ -276,6 +299,18 @@ def provide_feedback(
     return feedback
 
 
+def _skip_condition_met(skip_condition, values):
+    """all_null / all_false / all_true over a prompt's filtered values; any
+    other condition never skips."""
+    if skip_condition == "all_null":
+        return all(value is None or value == "" or value == "None" for value in values)
+    if skip_condition == "all_false":
+        return all(value is False or value == "False" for value in values)
+    if skip_condition == "all_true":
+        return all(value is True or value == "True" for value in values)
+    return False
+
+
 # Provide feedback using multiple prompts (new system)
 def provide_feedback_prompts(
     transition,
@@ -306,6 +341,12 @@ def provide_feedback_prompts(
             prompt_metadata = {
                 k: v for k, v in full_metadata.items() if k in filter_keys
             }
+
+            skip_condition = prompt.get("skip_condition")
+            if skip_condition and _skip_condition_met(
+                skip_condition, list(prompt_metadata.values())
+            ):
+                continue
 
         # Combine legacy tokens with prompt-specific tokens
         if legacy_tokens_for_ai:

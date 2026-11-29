@@ -222,12 +222,13 @@ def reset_stats():
 # ── Transport ──────────────────────────────────────────────────────
 
 
-def _post_json(url, payload, key_env, timeout):
+def _post_json(url, payload, key_env, timeout, env=None):
     """One POST (GET when payload is None). The bearer is read from the
     environment HERE & travels only in the header; an error carries the
     status & a body head, never the request."""
+    env = os.environ if env is None else env
     headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
-    key = (os.environ.get(key_env) or "").strip() if key_env else ""
+    key = (env.get(key_env) or "").strip() if key_env else ""
     if key:
         headers["Authorization"] = f"Bearer {key}"
     data = None
@@ -249,9 +250,9 @@ def _post_json(url, payload, key_env, timeout):
         raise ClassifierError(f"{type(exc).__name__}: {exc}"[:200]) from exc
 
 
-def _cool(label):
+def _cool(label, env=None):
     with _cooling_lock:
-        _cooling[label] = time.monotonic() + default_cooldown()
+        _cooling[label] = time.monotonic() + default_cooldown(env)
 
 
 def _is_cooling(label):
@@ -265,7 +266,7 @@ def _reset_cooling():
 
 
 def _record(ms, ok, usage=None):
-    usage = usage or {}
+    usage = usage if isinstance(usage, dict) else {}
     with _stats_lock:
         _stats["calls"] += 1
         _stats["ok" if ok else "errors"] += 1
@@ -285,26 +286,28 @@ RETRY_STATUSES = ("HTTP 529", "HTTP 429", "HTTP 503")
 RETRY_DELAY_S = 0.5
 
 
-def _post_with_retry(url, payload, key_env, timeout):
+def _post_with_retry(url, payload, key_env, timeout, env=None):
     try:
-        return _post_json(url, payload, key_env, timeout)
+        return _post_json(url, payload, key_env, timeout, env=env)
     except ClassifierError as exc:
         if not str(exc).startswith(RETRY_STATUSES):
             raise
         time.sleep(RETRY_DELAY_S)
-        return _post_json(url, payload, key_env, timeout)
+        return _post_json(url, payload, key_env, timeout, env=env)
 
 
-def _ask_instance(label, cfg, model, state, questions, timeout):
+def _ask_instance(label, cfg, model, state, questions, timeout, env=None):
     """One instance, one POST: the answers dict plus `_model` & `_instance`.
     Raises ClassifierError on any failure, after recording & cooling."""
     payload = {"state": state, "model": model, "questions": questions}
     t0 = time.monotonic()
     try:
         body = _post_with_retry(
-            cfg["base"] + "/v1/systemone", payload, cfg["key_env"], timeout
+            cfg["base"] + "/v1/systemone", payload, cfg["key_env"], timeout, env=env
         )
         data = json.loads(body)
+        if not isinstance(data, dict):
+            raise ClassifierError("response is not an object")
         answers = data.get("answers")
         if not isinstance(answers, dict):
             raise ClassifierError("no answers in response")
@@ -313,7 +316,7 @@ def _ask_instance(label, cfg, model, state, questions, timeout):
             raise ClassifierError(f"unanswered: {', '.join(missing)}")
     except Exception as exc:  # noqa: BLE001
         _record((time.monotonic() - t0) * 1000.0, False)
-        _cool(label)
+        _cool(label, env=env)
         log.warning("classifier %s failed: %s", label, str(exc)[:200])
         raise ClassifierError(f"{label}: {exc}"[:200]) from exc
     _record((time.monotonic() - t0) * 1000.0, True, usage=data.get("usage"))
@@ -343,6 +346,7 @@ def classify(state, questions, *, model=None, timeout=None, env=None):
                 state,
                 questions,
                 timeout or default_timeout(env),
+                env=env,
             )
         except ClassifierError as exc:
             last = str(exc)
@@ -359,8 +363,21 @@ def list_models(env=None, timeout=None):
                 None,
                 cfg["key_env"],
                 timeout or default_timeout(env),
+                env=env,
             )
-            rows = json.loads(body).get("models") or []
+            try:
+                data = json.loads(body)
+            except ValueError as exc:
+                raise ClassifierError(
+                    f"invalid JSON in models response: {exc}"
+                ) from exc
+            if not isinstance(data, dict):
+                raise ClassifierError("models response is not an object")
+            rows = data.get("models")
+            if rows is None:
+                rows = []
+            if not isinstance(rows, list):
+                raise ClassifierError("models field is not a list")
             out[label] = [r.get("name") for r in rows if isinstance(r, dict)]
         except ClassifierError as exc:
             out[label] = str(exc)
@@ -397,8 +414,22 @@ def choose(state, labels, *, instructions=None, criteria=None, extra=None, **kw)
             questions[name] = eq
     ans = classify(state, questions, **kw)
     a = ans["answer"]
-    probs = a.get("probabilities") or {}
-    dist = {label: float(probs.get(label, 0.0)) for label in labels}
+    if not isinstance(a, dict):
+        raise ClassifierError("choice answer is not an object")
+    probs = a.get("probabilities")
+    if probs is None:
+        probs = {}
+    elif not isinstance(probs, dict):
+        raise ClassifierError("choice probabilities is not an object")
+    dist = {}
+    for label in labels:
+        raw = probs.get(label, 0.0)
+        try:
+            dist[label] = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ClassifierError(
+                f"choice probability for '{label}' is not a number"
+            ) from exc
     total = sum(dist.values())
     if total > 0:
         dist = {label: v / total for label, v in dist.items()}
@@ -427,10 +458,15 @@ def yes_no(state, instructions, *, true=None, false=None, **kw):
     if true or false:
         q["criteria"] = {"true": true, "false": false}
     a = classify(state, {"answer": q}, **kw)["answer"]
+    if not isinstance(a, dict):
+        raise ClassifierError("noul answer is not an object")
     p = a.get("noul")
     if p is None:
         raise ClassifierError("noul answer carried no probability")
-    return float(p)
+    try:
+        return float(p)
+    except (TypeError, ValueError) as exc:
+        raise ClassifierError("noul probability is not a number") from exc
 
 
 def score(state, levels, *, instructions=None, **kw):
@@ -442,17 +478,36 @@ def score(state, levels, *, instructions=None, **kw):
         q["instructions"] = instructions
     ans = classify(state, {"answer": q}, **kw)
     a = ans["answer"]
-    if a.get("score") is None:
+    if not isinstance(a, dict):
+        raise ClassifierError("score answer is not an object")
+    raw_score = a.get("score")
+    if raw_score is None:
         raise ClassifierError("score answer carried no score")
-    probs = a.get("probabilities") or {}
+    try:
+        numeric_score = float(raw_score)
+    except (TypeError, ValueError) as exc:
+        raise ClassifierError("score value is not a number") from exc
+    probs = a.get("probabilities")
+    if probs is None:
+        probs = {}
+    elif not isinstance(probs, dict):
+        raise ClassifierError("score probabilities is not an object")
+    dist = {}
+    for k, v in probs.items():
+        try:
+            idx = int(k)
+        except (TypeError, ValueError):
+            continue
+        try:
+            dist[idx] = round(float(v), 4)
+        except (TypeError, ValueError) as exc:
+            raise ClassifierError(
+                f"score probability for '{k}' is not a number"
+            ) from exc
     return dict(
-        score=float(a["score"]),
+        score=numeric_score,
         confidence=_round(a.get("confidence")),
-        dist={
-            int(k): round(float(v), 4)
-            for k, v in probs.items()
-            if str(k).lstrip("-").isdigit()
-        },
+        dist=dist,
         model=ans.get("_model"),
         instance=ans.get("_instance"),
     )
@@ -467,7 +522,9 @@ def _bucket_name(bucket):
     return str(bucket)
 
 
-def categorize(question, response, buckets, tokens_for_ai, *, model=None, timeout=None):
+def categorize(
+    question, response, buckets, tokens_for_ai, *, model=None, timeout=None, env=None
+):
     """Route one `categorize_response` to a classifier model: QUESTION +
     RESPONSE as the state, the step's `tokens_for_ai` as the instructions,
     the bucket names as the choice set. Returns the `choose` readout with
@@ -487,8 +544,9 @@ def categorize(question, response, buckets, tokens_for_ai, *, model=None, timeou
         instructions=(tokens_for_ai or "").strip() or None,
         model=model,
         timeout=timeout,
+        env=env,
     )
-    floor = min_p()
+    floor = min_p(env)
     if floor and d["p"] < floor:
         raise ClassifierError(f"low p {d['p']} < {floor}: chat decides")
     return d

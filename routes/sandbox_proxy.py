@@ -51,7 +51,17 @@ STANDARD = (
 )
 # Never taken from a sandbox: the model is its chat's, one answer per call,
 # & nothing that could carry or name a credential or another endpoint.
-REFUSED = ("model", "n", "user", "api_key", "api_base", "base_url", "extra_headers")
+REFUSED = (
+    "model",
+    "n",
+    "best_of",
+    "store",
+    "user",
+    "api_key",
+    "api_base",
+    "base_url",
+    "extra_headers",
+)
 
 
 def _error(status, message):
@@ -88,14 +98,17 @@ def note_thinking_only(sandbox, body, content, tool_calls, reasoning, finish):
     parser never sees."""
     if (content or "").strip() or tool_calls or not (reasoning or "").strip():
         return
-    kwargs = body.get("chat_template_kwargs") or {}
+    raw_kwargs = body.get("chat_template_kwargs")
+    kwargs = raw_kwargs if isinstance(raw_kwargs, dict) else {}
+    raw_tools = body.get("tools")
+    tools = raw_tools if isinstance(raw_tools, list) else []
     tail = " ".join(str(reasoning).split())[-160:]
     print(
         f"[WARN] sandbox {sandbox.name}: thinking-only reply "
         f"finish={finish} reasoning={len(reasoning)} chars "
         f"max_tokens={body.get('max_tokens') or body.get('max_completion_tokens')} "
         f"enable_thinking={kwargs.get('enable_thinking', 'unset')} "
-        f"tools={len(body.get('tools') or [])} "
+        f"tools={len(tools)} "
         f"tool_call_in_thinking={'<tool_call>' in str(reasoning)} tail={tail!r}"
     )
 
@@ -114,6 +127,8 @@ def chat_completions():
     if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
         return _error(400, "messages required")
     ask = {key: body[key] for key in STANDARD if key in body}
+    if "stream" in ask and not isinstance(ask["stream"], bool):
+        return _error(400, "stream must be boolean")
     extra = {
         key: value
         for key, value in body.items()

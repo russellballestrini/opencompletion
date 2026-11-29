@@ -389,6 +389,7 @@ def test_picking_an_image_model_draws_instead_of_chatting(test_app, monkeypatch)
         app_module.gevent, "spawn", lambda fn, *a, **k: spawned.append((fn, a))
     )
     monkeypatch.setattr(app_module, "emit", lambda *a, **k: None)
+    monkeypatch.setitem(app_module.MODEL_CLIENT_MAP, "gpt-image-2", object())
     app_module.dispatch_message(room, "fox", "a cat", ["gpt-image-2"])
     assert spawned == [
         (app_module.generate_image, ("lobby", "a cat", "fox", "gpt-image-2"))
