@@ -574,3 +574,164 @@ def test_a_page_quoting_a_challenge_is_no_challenge():
 def test_a_large_page_is_never_read_as_a_challenge():
     big = ANUBIS_PAGE + "<p>" + "x" * mod.BOT_CHALLENGE_MAX_BYTES + "</p>"
     assert mod.bot_challenge(big) == ""
+
+
+# --------------------------------------------------------------------
+# Hardening regressions: IP validation, URI parsing, feeds, PDF,
+# bot-challenge false positives, scoring, and knapsack
+# --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("addr,expected", [
+    ("93.184.216.34", True),
+    ("2606:2800:220:1:248:1893:25c8:1946", True),
+    ("::ffff:8.8.8.8", True),
+    ("127.0.0.1", False),
+    ("10.0.0.1", False),
+    ("172.16.0.1", False),
+    ("192.168.1.1", False),
+    ("169.254.169.254", False),
+    ("0.0.0.0", False),
+    ("224.0.0.1", False),
+    ("::1", False),
+    ("fe80::1", False),
+    ("fc00::1", False),
+    ("::ffff:127.0.0.1", False),
+    ("::ffff:169.254.169.254", False),
+    ("64:ff9b::7f00:1", False),
+    ("64:ff9b:1::1", False),
+    ("not-an-ip", False),
+])
+def test_is_public_ip_classifies_addresses(addr, expected):
+    assert mod.is_public_ip(addr) is expected
+
+
+def test_bot_challenge_ignores_prose_mentions_outside_script_or_iframe():
+    prose_cf = "<html><body><p>Cloudflare sets window._cf_chl_opt in JS.</p></body></html>"
+    prose_dd = "<html><body><p>DataDome uses //ct.captcha-delivery.com/ scripts.</p></body></html>"
+    assert mod.bot_challenge(prose_cf) == ""
+    assert mod.bot_challenge(prose_dd) == ""
+
+
+def test_retry_after_handles_unicode_digits_and_naive_dates():
+    assert mod._retry_after_s("²", now=0.0) is None
+    assert mod._retry_after_s("120", now=0.0) == 120.0
+    # HTTP date without explicit tz offset is treated as UTC
+    val = mod._retry_after_s("Thu, 01 Jan 1970 00:02:00", now=0.0)
+    assert val == pytest.approx(120.0)
+
+
+def test_refusals_canonicalize_uri_keys_and_ignore_empty_hosts():
+    mod.clear_refusals()
+    try:
+        mod.remember_refusal("https://EXAMPLE.COM:443/secret#frag", 403, now=0.0)
+        assert mod.active_refusal("https://example.com/secret", now=1.0) is not None
+        # Empty host must never create a global "host:" key
+        mod.remember_refusal("not-a-uri", 429, now=0.0)
+        assert mod.active_refusal("another-bare", now=1.0) is None
+    finally:
+        mod.clear_refusals()
+
+
+def test_strip_uri_fragment_handles_ipv6_uppercase_and_relative():
+    assert strip_uri_fragment("https://EXAMPLE.COM/p#x") == "https://example.com/p"
+    assert strip_uri_fragment("http://[2001:db8::1]:8080/a#b") == "http://[2001:db8::1]:8080/a"
+    assert strip_uri_fragment("relative/path#frag") == "relative/path"
+    assert strip_uri_fragment("http://[::1#frag") == "http://[::1"
+
+
+def test_parse_sitemap_bad_priority_empty_loc_and_sub_sitemap_schemes():
+    xml = (
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        '<url><loc>   </loc></url>'
+        '<url><loc>https://example.com/ok</loc><priority>invalid</priority></url>'
+        '</urlset>'
+    )
+    items, _ = mod.parse_sitemap(xml, BASE)
+    assert len(items) == 1
+    assert _loc(items[0]) == "https://example.com/ok"
+    assert items[0].priority == 0.5
+
+    idx = (
+        '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        '<sitemap><loc>/sub.xml</loc></sitemap>'
+        '<sitemap><loc>file:///etc/passwd</loc></sitemap>'
+        '</sitemapindex>'
+    )
+    _, subs = mod.parse_sitemap(idx, BASE)
+    assert subs == ["https://example.com/sub.xml"]
+
+
+def test_parse_feed_detects_rss_before_feed_and_past_1000_bytes():
+    padded_rss = (
+        "<?xml version='1.0'?>" + ("<!-- " + "x" * 1200 + " -->")
+        + "<rss version='2.0'><channel><feedburner:info/>"
+        + "<item><link>https://example.com/post</link></item>"
+        + "</channel></rss>"
+    )
+    items, subs = parse_feed(padded_rss, BASE)
+    assert [_loc(i) for i in items] == ["https://example.com/post"]
+    assert subs == []
+
+
+def test_parse_atom_prefers_alternate_link():
+    xml = (
+        "<feed xmlns='http://www.w3.org/2005/Atom'><entry>"
+        "<link rel='self' href='https://example.com/self'/>"
+        "<link rel='alternate' href='https://example.com/article'/>"
+        "</entry></feed>"
+    )
+    assert [_loc(i) for i in parse_atom(xml, BASE)] == ["https://example.com/article"]
+
+
+def test_discover_feeds_handles_uppercase_rel_port_and_invalid_base():
+    html = '<link rel="ALTERNATE" type="APPLICATION/RSS+XML" href="/rss.xml">'
+    found = discover_feeds(html, "https://example.com:8443/blog")
+    assert "https://example.com:8443/rss.xml" in found
+    assert "https://example.com:8443/sitemap.xml" in found
+    assert discover_feeds("", "not-a-uri") == []
+
+
+def test_encrypted_pdf_handles_empty_and_locked_passwords(monkeypatch):
+    class _EncryptedReader(_FakeReader):
+        def __init__(self, decrypt_result, *pages):
+            super().__init__(*pages)
+            self.is_encrypted = True
+            self._decrypt_result = decrypt_result
+
+        def decrypt(self, password):
+            return self._decrypt_result
+
+    monkeypatch.setattr(mod, "PDF_SUPPORT", True)
+    monkeypatch.setattr(mod, "PdfReader", lambda s: _EncryptedReader(1, "Unlocked."))
+    assert mod.extract_text_from_pdf(b"%PDF") == "Unlocked."
+
+    monkeypatch.setattr(mod, "PdfReader", lambda s: _EncryptedReader(0, "Locked."))
+    assert mod.extract_text_from_pdf(b"%PDF") is None
+
+
+def test_stemmer_and_scoring_regressions(fetcher):
+    assert fetcher._simple_stem("darkness") == "dark"
+    # Empty/whitespace keywords must not match everything
+    assert fetcher._score_link("https://example.com/about", "About", ["", "   "]) == 0.0
+    # Scheme/host words like "https" or "example" must not match path/query scoring
+    assert fetcher._score_link("https://example.com/about", "About", ["https", "example"]) == 0.0
+
+
+def test_knapsack_handles_missing_fields_zero_tokens_and_best_single(fetcher):
+    # Missing title/score and tokens=None/0 must not crash
+    pages = [
+        {"uri": "a", "tokens": None, "text": "hello world " * 20, "score": 5.0},
+        {"uri": "b", "tokens": 0, "score": 1.0},
+        {"uri": "c", "tokens": 50},
+    ]
+    out = fetcher.select_pages_by_token_budget(pages, 1000, reserve_tokens=0)
+    assert len(out) == 3
+
+    # 2-approximation: high-value single page beats tiny high-ratio crumb
+    knapsack_pages = [
+        _page(2.0, 1, "crumb"),
+        _page(100.0, 100, "gold"),
+    ]
+    best = fetcher.select_pages_by_token_budget(knapsack_pages, 100, reserve_tokens=0)
+    assert [_loc(p) for p in best] == ["gold"]

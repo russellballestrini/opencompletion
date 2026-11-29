@@ -129,12 +129,18 @@ class GuardedFetcher(crawler.AsyncWebFetcher):
 
 
 async def _fetch(url):
-    fetcher = GuardedFetcher(user_agent=USER_AGENT, fast_mode=True)
+    # PublicOnlyConnector already enforces web_fetch.is_public() on every hop.
+    fetcher = GuardedFetcher(
+        user_agent=USER_AGENT, fast_mode=True, allow_private_ips=True
+    )
     try:
         html, _links = await fetcher.fetch_webpage(url)
         if not html:
             failure = crawler.get_last_fetch_error()
-            if isinstance(failure, dict) and failure.get("uri") == url:
+            if isinstance(failure, dict) and url in (
+                failure.get("uri"),
+                failure.get("requested_uri"),
+            ):
                 failure = dict(failure)
             else:
                 failure = None

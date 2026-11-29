@@ -29,6 +29,7 @@ pytest.importorskip("shared_web_fetcher")
 from shared_web_fetcher import (  # noqa: E402
     CrawlMode,
     extract_media_from_html,
+    extract_page_links,
     parse_sitemap,
 )
 
@@ -173,3 +174,58 @@ def test_a_malformed_sitemap_yields_nothing_rather_than_raising():
     a crawl."""
     items, subs = parse_sitemap("<not xml at all", BASE)
     assert items == [] and subs == []
+
+
+# --------------------------------------------------------------------
+# HTML meta refresh: the wire keyword is url= (HTML Living Standard)
+# --------------------------------------------------------------------
+
+
+def test_meta_refresh_uses_standard_url_keyword():
+    html = (
+        '<html><head>'
+        '<meta http-equiv="refresh" content="0; url=/redirected">'
+        '</head></html>'
+    )
+    assert extract_page_links(html, BASE) == ["https://example.com/redirected"]
+
+
+def test_meta_refresh_supports_decimal_delay_and_comma():
+    html = (
+        '<html><head>'
+        '<meta http-equiv="refresh" content="1.5, URL=\'/next\'">'
+        '</head></html>'
+    )
+    assert extract_page_links(html, BASE) == ["https://example.com/next"]
+
+
+def test_meta_refresh_does_not_match_nonstandard_uri_keyword():
+    html = (
+        '<html><head>'
+        '<meta http-equiv="refresh" content="0; uri=/wrong">'
+        '</head></html>'
+    )
+    assert extract_page_links(html, BASE) == []
+
+
+# --------------------------------------------------------------------
+# CSS @font-face multi-source and linear-time scanning
+# --------------------------------------------------------------------
+
+
+def test_a_multi_source_font_face_extracts_every_url():
+    html = (
+        '<style>@font-face { font-family: X; '
+        'src: url(/f/a.woff2) format("woff2"), url("/f/a.woff") format("woff"); }'
+        '</style>'
+    )
+    got = _uris(html)
+    assert "https://example.com/f/a.woff2" in got
+    assert "https://example.com/f/a.woff" in got
+
+
+def test_unclosed_font_face_blocks_do_not_backtrack():
+    """Adversarial unclosed @font-face blocks must scan in linear time."""
+    evil_css = "@font-face {" * 2000 + "color: red;"
+    html = f"<style>{evil_css}</style>"
+    assert _uris(html) == []

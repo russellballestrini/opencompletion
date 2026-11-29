@@ -591,3 +591,68 @@ def test_a_depth_that_yields_nothing_ends_the_crawl():
     site = Site({HOME: _page("/dead1", "/dead2")},
                 fail={HOME + "dead1", HOME + "dead2"})
     assert len(crawl(site, depth=5)) == 1
+
+
+# --------------------------------------------------------------------
+# Hardening regressions: bounds, partial-wave failures, per-page dedup,
+# cross-domain zero-score guard, URI normalization
+# --------------------------------------------------------------------
+
+
+def test_max_pages_zero_or_invalid_negative_fetches_nothing():
+    site = Site({HOME: _page("/a"), HOME + "a": _page()})
+    assert crawl(site, max_pages=0) == []
+    assert site.fetched == []
+    assert crawl(site, max_pages=-5) == []
+    assert site.fetched == []
+
+
+def test_invalid_negative_depth_is_clamped_to_zero():
+    site = Site({HOME: _page("/a"), HOME + "a": _page()})
+    got = crawl(site, depth=-5, max_pages=10)
+    assert len(got) == 1
+    assert _loc(got[0]) == HOME
+
+
+def test_partial_wave_failure_retries_remaining_same_depth_candidates():
+    """When the first wave of depth-1 candidates fails, remaining unvisited
+    depth-1 candidates must still be tried without leaking grandchildren."""
+    site = Site(
+        {
+            HOME: _page("/dead", "/alive"),
+            HOME + "alive": _page("/grandchild"),
+            HOME + "grandchild": _page(),
+        },
+        fail={HOME + "dead"},
+    )
+    got = {_loc(p) for p in crawl(site, depth=1, max_pages=2)}
+    assert HOME + "alive" in got
+    assert HOME + "grandchild" not in got
+
+
+def test_duplicate_zero_score_cross_domain_links_cannot_escape_domain():
+    """Even 20 repeated links to an unrelated off-domain page must not
+    cross domains via seen_count alone."""
+    other = "https://other.example.org/share"
+    many_links = [other] * 20
+    site = Site({HOME: _page(*many_links), other: _page()})
+    got = {_loc(p) for p in crawl(site, depth=2, max_pages=10)}
+    assert other not in got
+
+
+def test_start_uri_normalization_deduplicates_root_variants():
+    site = Site({HOME: _page("/", "https://EXAMPLE.COM", "/a"), HOME + "a": _page()})
+    got = crawl(site, start="https://EXAMPLE.COM", depth=1, max_pages=10)
+    assert site.fetched.count(HOME) == 1
+    assert len(got) == 2
+
+
+def test_keyword_variations_alone_enable_anchor_extraction():
+    site = Site({
+        HOME: _links(("/p1", "hash tree guide"), ("/p2", "unrelated")),
+        HOME + "p1": _page(),
+        HOME + "p2": _page(),
+    })
+    got = {_loc(p) for p in crawl(site, depth=1, max_pages=2, keyword_variations=["hash"])}
+    assert HOME + "p1" in got
+    assert HOME + "p2" not in got

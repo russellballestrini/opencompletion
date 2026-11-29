@@ -6,7 +6,7 @@ and async fetching functionality.
 """
 
 import pytest
-from unittest.mock import Mock, AsyncMock, patch, MagicMock
+from unittest.mock import AsyncMock, patch, MagicMock
 import asyncio
 import aiohttp
 
@@ -154,7 +154,7 @@ class TestMetaRefresh:
 
     UNTURF_HTML = (
         '<!DOCTYPE html><html lang="en"><head>'
-        '<meta http-equiv="Refresh" content="0; uri=\'/let-us-define-a-permacomputer/\'" />'
+        '<meta http-equiv="Refresh" content="0; url=\'/let-us-define-a-permacomputer/\'" />'
         '</head><body></body></html>'
     )
 
@@ -169,15 +169,19 @@ class TestMetaRefresh:
         assert out == ["https://www.unturf.com/let-us-define-a-permacomputer/"]
 
     def test_meta_refresh_variants(self):
-        """Bare URI, no leading whitespace, uppercase, no space after ;."""
+        """Bare URL, decimal delay, comma separator, uppercase, no space after ;."""
 
-        # Bare URI, no quotes
-        html = '<html><head><meta http-equiv="refresh" content="5;uri=https://ex.com/t"></head></html>'
+        # Bare URL, no quotes
+        html = '<html><head><meta http-equiv="refresh" content="5;url=https://ex.com/t"></head></html>'
         assert extract_page_links(html, "https://a.com/") == ["https://ex.com/t"]
 
-        # Uppercase http-equiv value
-        html = '<html><head><meta http-equiv="REFRESH" content="0; URI=/t"></head></html>'
+        # Uppercase http-equiv value and URL=
+        html = '<html><head><meta http-equiv="REFRESH" content="0; URL=/t"></head></html>'
         assert extract_page_links(html, "https://a.com/") == ["https://a.com/t"]
+
+        # Decimal delay and comma separator
+        html = '<html><head><meta http-equiv="refresh" content="0.5, url=/dec"></head></html>'
+        assert extract_page_links(html, "https://a.com/") == ["https://a.com/dec"]
 
     def test_non_refresh_meta_ignored(self):
 
@@ -192,7 +196,7 @@ class TestMetaRefresh:
         enqueues the redirect target first when a page has both."""
 
         html = (
-            '<html><head><meta http-equiv="Refresh" content="0;uri=/target">'
+            '<html><head><meta http-equiv="Refresh" content="0;url=/target">'
             '</head><body><a href="/x">x</a></body></html>'
         )
         assert extract_page_links(html, "https://a.com/") == [
@@ -202,13 +206,13 @@ class TestMetaRefresh:
 
     def test_meta_refresh_anchor_text_mode(self):
 
-        html = '<html><head><meta http-equiv="Refresh" content="0;uri=/t"></head></html>'
+        html = '<html><head><meta http-equiv="Refresh" content="0;url=/t"></head></html>'
         out = extract_page_links(html, "https://a.com/", extract_anchor_text=True)
         assert out == [{"uri": "https://a.com/t", "anchor_text": ""}]
 
     def test_meta_refresh_lxml_bs4_parity(self):
         html = (
-            '<html><head><meta http-equiv="Refresh" content="0;uri=/target">'
+            '<html><head><meta http-equiv="Refresh" content="0;url=/target">'
             '</head><body><a href="/x">x</a></body></html>'
         )
         assert (
@@ -219,7 +223,7 @@ class TestMetaRefresh:
     def test_meta_refresh_bad_scheme_dropped(self):
 
         # ftp:// isn't followable by the crawler; skip.
-        html = '<html><head><meta http-equiv="Refresh" content="0;uri=ftp://x.com/y"></head></html>'
+        html = '<html><head><meta http-equiv="Refresh" content="0;url=ftp://x.com/y"></head></html>'
         assert extract_page_links(html, "https://a.com/") == []
 
 
@@ -593,9 +597,7 @@ class TestAsyncWebFetcherAsync:
         domain = "example.com"
 
         # First request should not delay
-        start = asyncio.get_event_loop().time()
         await fetcher._enforce_crawl_delay(domain)
-        first_time = asyncio.get_event_loop().time() - start
 
         # Second request should delay
         start = asyncio.get_event_loop().time()
@@ -659,6 +661,127 @@ class TestExtensionSets:
         assert '.wav' in AUDIO_EXTENSIONS
         assert '.ogg' in AUDIO_EXTENSIONS
         assert '.flac' in AUDIO_EXTENSIONS
+
+
+class TestHardeningRegressions:
+    """Regression tests for session lifecycle, SSRF resolver, crawl delay, and parity."""
+
+    def test_cross_loop_session_rebuilds_cleanly(self):
+        f = AsyncWebFetcher()
+
+        async def get_once():
+            s = await f._get_session()
+            return s
+
+        s1 = asyncio.run(get_once())
+        s2 = asyncio.run(get_once())
+        assert s2 is not s1
+        assert not s2.closed
+
+        async def close_on_same_loop():
+            await f._get_session()
+            await f.aclose()
+
+        asyncio.run(close_on_same_loop())
+
+    def test_async_context_manager_closes_session(self):
+        async def go():
+            async with AsyncWebFetcher() as f:
+                s = await f._get_session()
+                assert not s.closed
+            assert s.closed
+            assert f._session is None
+
+        asyncio.run(go())
+
+    def test_public_only_resolver_blocks_private_ips(self):
+        import shared_web_fetcher as mod
+
+        class _FakeInner(aiohttp.abc.AbstractResolver):
+            def __init__(self, ip):
+                self._ip = ip
+
+            async def resolve(self, host, port=0, family=0):
+                return [{"hostname": host, "host": self._ip, "port": port, "family": 2, "proto": 6, "flags": 0}]
+
+            async def close(self):
+                pass
+
+        async def go():
+            bad = mod._PublicOnlyResolver(_FakeInner("127.0.0.1"))
+            with pytest.raises(aiohttp.ClientError):
+                await bad.resolve("evil.example", 80)
+
+            mapped = mod._PublicOnlyResolver(_FakeInner("::ffff:169.254.169.254"))
+            with pytest.raises(aiohttp.ClientError):
+                await mapped.resolve("evil.example", 80)
+
+            nat64 = mod._PublicOnlyResolver(_FakeInner("64:ff9b::7f00:1"))
+            with pytest.raises(aiohttp.ClientError):
+                await nat64.resolve("evil.example", 80)
+
+            good = mod._PublicOnlyResolver(_FakeInner("93.184.216.34"))
+            res = await good.resolve("example.com", 80)
+            assert res[0]["host"] == "93.184.216.34"
+
+        asyncio.run(go())
+
+    def test_concurrent_crawl_delay_serializes_slots(self):
+        async def go():
+            import time as _t
+
+            f = AsyncWebFetcher(fast_mode=False, default_crawl_delay=0.12)
+            t0 = _t.monotonic()
+            await asyncio.gather(
+                f._enforce_crawl_delay("polite.example"),
+                f._enforce_crawl_delay("polite.example"),
+                f._enforce_crawl_delay("polite.example"),
+            )
+            elapsed = _t.monotonic() - t0
+            assert elapsed >= 0.20
+
+        asyncio.run(go())
+
+    def test_last_fetch_error_isolated_across_concurrent_tasks(self):
+        import shared_web_fetcher as mod
+
+        async def go():
+            ev1 = asyncio.Event()
+            ev2 = asyncio.Event()
+
+            async def task_a():
+                mod._set_last_fetch_error({"type": "timeout", "uri": "https://a.example/"})
+                ev1.set()
+                await ev2.wait()
+                return get_last_fetch_error()
+
+            async def task_b():
+                await ev1.wait()
+                mod._set_last_fetch_error({"type": "dns", "uri": "https://b.example/"})
+                ev2.set()
+                return get_last_fetch_error()
+
+            err_a, err_b = await asyncio.gather(task_a(), task_b())
+            assert err_a["type"] == "timeout"
+            assert err_b["type"] == "dns"
+
+        clear_last_fetch_error()
+        asyncio.run(go())
+        clear_last_fetch_error()
+
+    def test_lxml_and_bs4_parity_on_edge_cases(self):
+        html = (
+            '<html><body>'
+            '<a href="">empty</a>'
+            '<a href="   JAVASCRIPT:alert(1)">js</a>'
+            '<a href=" /ok " rel="NOFOLLOW">nf</a>'
+            '<a href="http://[::1">bad ipv6</a>'
+            '<a href="/good">  Hello\n   World  </a>'
+            '</body></html>'
+        )
+        lxml_out = extract_page_links(html, "https://example.com/", extract_anchor_text=True)
+        bs4_out = _extract_page_links_bs4(html, "https://example.com/", extract_anchor_text=True)
+        assert lxml_out == bs4_out == [{"uri": "https://example.com/good", "anchor_text": "Hello World"}]
 
 
 if __name__ == '__main__':

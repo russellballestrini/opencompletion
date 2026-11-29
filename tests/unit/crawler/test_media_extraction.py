@@ -598,3 +598,61 @@ def test_searchable_text_dedupes_across_kinds():
     m.add_img_alt("repeated")
     m.add_figcaption("repeated")
     assert m.to_searchable_text() == "repeated"
+
+
+# --------------------------------------------------------------------
+# Hardening regressions: srcset commas, unicode pixels, video poster
+# in IMAGES mode, scheme filtering, slashless relative links
+# --------------------------------------------------------------------
+
+
+def test_srcset_urls_containing_commas_are_not_shattered():
+    html = (
+        '<img srcset="https://cdn.example.com/w_400,f_auto/a.jpg 1x, '
+        'https://cdn.example.com/w_800,f_auto/a.jpg 2x">'
+    )
+    assert uris(html) == [
+        "https://cdn.example.com/w_400,f_auto/a.jpg",
+        "https://cdn.example.com/w_800,f_auto/a.jpg",
+    ]
+
+
+def test_unicode_superscript_dimensions_do_not_crash():
+    got = one('<img src="/a.png" width="²" height="³">')
+    assert (got["width"], got["height"]) == (None, None)
+
+
+def test_video_poster_is_collected_in_images_mode_without_video_src():
+    html = '<video src="/v/clip.mp4" poster="/v/poster.jpg"></video>'
+    got = items(html, mode=CrawlMode.IMAGES)
+    assert [_loc(i) for i in got] == ["https://example.com/v/poster.jpg"]
+    assert got[0]["media_type"] == "image"
+
+
+def test_non_http_media_schemes_are_rejected():
+    html = (
+        '<img src="javascript:alert(1)">'
+        '<img src="file:///etc/passwd">'
+        '<img src="DATA:image/png;base64,AAAA">'
+    )
+    assert uris(html) == []
+
+
+def test_slashless_relative_media_link_and_detail_page():
+    html = '<a href="photo.jpg">Full</a>'
+    assert uris(html) == ["https://example.com/page/photo.jpg"]
+
+    # Thumbnail linking to slashless full.jpg has no detail page
+    got = items('<a href="full.jpg"><img src="thumb.jpg"></a>')
+    thumb = [i for i in got if _loc(i).endswith("thumb.jpg")][0]
+    assert _detail(thumb) is None
+
+
+def test_uppercase_link_rel_and_as_attributes_are_recognized():
+    html = (
+        '<link rel="STYLESHEET" href="/s/main.css">'
+        '<link rel="PRELOAD" as="FONT" href="/f/font.woff2">'
+    )
+    got = {i["media_type"]: _loc(i) for i in items(html)}
+    assert got["style"] == "https://example.com/s/main.css"
+    assert got["font"] == "https://example.com/f/font.woff2"
