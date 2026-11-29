@@ -55,6 +55,17 @@ ROBOTS = "https://example.com/robots.txt"
 # --------------------------------------------------------------------
 
 
+class _ReplyStream:
+    """Minimal aiohttp StreamReader double supporting ``iter_chunked``."""
+
+    def __init__(self, body: bytes):
+        self._body = body
+
+    async def iter_chunked(self, n: int):
+        for i in range(0, len(self._body), n):
+            yield self._body[i:i + n]
+
+
 class Reply:
     """One canned HTTP response."""
 
@@ -68,12 +79,16 @@ class Reply:
         self.requested = None
 
     @property
+    def content(self):
+        return _ReplyStream(self.body)
+
+    @property
     def url(self):
         # aiohttp reports the address AFTER redirects; callers stringify it.
         return self._final_uri or self.requested
 
-    async def text(self):
-        return self.body.decode("utf-8", "replace")
+    async def text(self, errors="replace"):
+        return self.body.decode("utf-8", errors)
 
     async def read(self):
         return self.body
@@ -673,14 +688,18 @@ def test_a_success_resets_the_timeout_count():
 
 
 def test_media_builds_and_closes_its_own_session_when_given_none(monkeypatch):
-    """The ownership rule: a session the method created is a session the
-    method must close, or a long crawl leaks sockets."""
+    """When session=None, fetch_media reuses the fetcher's shared session
+    and aclose()/async-with releases it cleanly."""
     transport = Transport({IMG: Reply(b"x", headers={"Content-Type": "image/jpeg"})})
     monkeypatch.setattr(mod.aiohttp, "ClientSession", lambda *a, **k: transport)
-    fetcher = AsyncWebFetcher(fast_mode=True)
-    fetcher._session = transport
-    assert run(fetcher.fetch_media(IMG)) is not None
-    assert transport.closed
+
+    async def go():
+        async with AsyncWebFetcher(fast_mode=True) as fetcher:
+            assert await fetcher.fetch_media(IMG) is not None
+            assert not transport.closed
+        assert transport.closed
+
+    run(go())
 
 
 # --------------------------------------------------------------------
@@ -980,10 +999,14 @@ def test_a_failing_detail_fetch_resolves_to_nothing():
 def test_resolution_builds_and_closes_its_own_session_when_given_none(monkeypatch):
     transport = Transport({DETAIL: html_reply('<img src="/media/42/full.jpg">')})
     monkeypatch.setattr(mod.aiohttp, "ClientSession", lambda *a, **k: transport)
-    fetcher = AsyncWebFetcher(fast_mode=True)
-    fetcher._session = transport
-    assert run(fetcher.resolve_canonical_image(DETAIL, THUMB)) is not None
-    assert transport.closed
+
+    async def go():
+        async with AsyncWebFetcher(fast_mode=True) as fetcher:
+            assert await fetcher.resolve_canonical_image(DETAIL, THUMB) is not None
+            assert not transport.closed
+        assert transport.closed
+
+    run(go())
 
 
 # --------------------------------------------------------------------
@@ -1049,6 +1072,225 @@ def test_a_failing_head_classifies_as_nothing():
 def test_the_classification_closes_a_session_it_built(monkeypatch):
     transport = Transport({BARE: Reply(headers={"Content-Type": "image/png"})})
     monkeypatch.setattr(mod.aiohttp, "ClientSession", lambda *a, **k: transport)
-    fetcher = AsyncWebFetcher(fast_mode=True)
-    assert run(fetcher.check_media_uri(BARE)) is not None
-    assert transport.closed
+
+    async def go():
+        async with AsyncWebFetcher(fast_mode=True) as fetcher:
+            assert await fetcher.check_media_uri(BARE) is not None
+            assert not transport.closed
+        assert transport.closed
+
+    run(go())
+
+
+# --------------------------------------------------------------------
+# Hardening regressions: SSRF, explicit redirects, streaming caps,
+# robots.txt resilience, PDF escaping, cache TTL & shape adaptation
+# --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("private_uri", [
+    "http://127.0.0.1/admin",
+    "http://169.254.169.254/latest/meta-data/",
+    "http://[::1]/secret",
+    "http://[::ffff:127.0.0.1]/secret",
+    "http://[64:ff9b::7f00:1]/secret",
+    "http://10.0.0.1/internal",
+])
+def test_private_ip_literals_are_blocked_by_default(private_uri):
+    fetcher, transport = wired({private_uri: html_reply(page(body="secret"))})
+    assert run(fetcher.fetch_webpage(private_uri)) == (None, [])
+    assert run(fetcher.fetch_media(private_uri, session=transport)) is None
+    assert run(fetcher.check_media_uri(private_uri, session=transport)) is None
+    assert run(fetcher.resolve_canonical_image(private_uri, THUMB, session=transport)) is None
+    assert transport.requests == []
+    assert transport.heads == []
+
+
+def test_allow_private_ips_opt_in_permits_loopback():
+    uri = "http://127.0.0.1/ok"
+    fetcher, transport = wired({uri: html_reply(page(body="local ok"))}, allow_private_ips=True)
+    html, _ = run(fetcher.fetch_webpage(uri))
+    assert "local ok" in html
+
+
+def test_explicit_redirect_follows_and_resolves_links_against_final_uri():
+    start = "https://example.com/old"
+    target = "https://other.example.org/sub/page"
+    fetcher, transport = wired({
+        start: Reply(status=301, headers={"Location": target}),
+        target: html_reply(page(extra='<a href="rel.html">rel</a>')),
+    })
+    html, links = run(fetcher.fetch_webpage(start, extract_links=True))
+    assert html is not None
+    assert links == ["https://other.example.org/sub/rel.html"]
+
+
+def test_redirect_to_private_ip_or_non_http_scheme_is_blocked():
+    for bad_loc in ("http://127.0.0.1/secret", "file:///etc/passwd"):
+        fetcher, transport = wired({
+            HOME: Reply(status=302, headers={"Location": bad_loc}),
+            bad_loc: html_reply(page(body="secret")),
+        })
+        assert run(fetcher.fetch_webpage(HOME)) == (None, [])
+        assert bad_loc not in transport.requests
+
+
+def test_redirect_to_disallowed_robots_target_is_blocked():
+    target = "https://other.example.org/private/page"
+    fetcher, transport = wired({
+        HOME: Reply(status=302, headers={"Location": target}),
+        "https://other.example.org/robots.txt": Reply("User-agent: *\nDisallow: /private/"),
+        target: html_reply(page(body="nope")),
+    })
+    assert run(fetcher.fetch_webpage(HOME)) == (None, [])
+    assert target not in transport.requests
+    assert mod.get_last_fetch_error()["type"] == "robots_txt"
+
+
+def test_redirect_chain_exceeding_five_hops_is_stopped():
+    routes = {
+        f"https://example.com/h{i}": Reply(status=302, headers={"Location": f"/h{i + 1}"})
+        for i in range(7)
+    }
+    routes["https://example.com/h7"] = html_reply(page(body="too far"))
+    fetcher, transport = wired(routes)
+    assert run(fetcher.fetch_webpage("https://example.com/h0")) == (None, [])
+    assert mod.get_last_fetch_error()["type"] == "too_many_redirects"
+    assert "https://example.com/h7" not in transport.requests
+
+
+def test_non_utf8_robots_txt_does_not_permanently_disallow():
+    raw_robots = b"User-agent: *\n# caf\xe9\nAllow: /\n"
+    fetcher, transport = wired({
+        ROBOTS: Reply(raw_robots),
+        HOME: html_reply(page(body="welcome")),
+    })
+    html, _ = run(fetcher.fetch_webpage(HOME))
+    assert "welcome" in html
+
+
+def test_robots_txt_429_and_bot_challenge_are_unreachable():
+    fetcher, transport = wired({
+        ROBOTS: Reply(status=429, headers={"Retry-After": "60"}),
+        HOME: html_reply(page(body="nope")),
+    })
+    assert run(fetcher.fetch_webpage(HOME)) == (None, [])
+    assert mod.get_last_fetch_error()["type"] == "robots_txt"
+    assert HOME not in transport.requests
+
+    mod.clear_refusals()
+    fetcher2, transport2 = wired({
+        ROBOTS: html_reply(CHALLENGE),
+        HOME: html_reply(page(body="nope")),
+    })
+    assert run(fetcher2.fetch_webpage(HOME)) == (None, [])
+    assert mod.get_last_fetch_error()["type"] == "robots_txt"
+    assert HOME not in transport2.requests
+
+
+def test_concurrent_robots_fetches_are_deduplicated():
+    fetcher, transport = wired({
+        ROBOTS: Reply("User-agent: *\nAllow: /"),
+        "https://example.com/a": html_reply(page(body="a")),
+        "https://example.com/b": html_reply(page(body="b")),
+        "https://example.com/c": html_reply(page(body="c")),
+    })
+
+    async def go():
+        await asyncio.gather(
+            fetcher.fetch_webpage("https://example.com/a"),
+            fetcher.fetch_webpage("https://example.com/b"),
+            fetcher.fetch_webpage("https://example.com/c"),
+        )
+
+    run(go())
+    assert transport.requests.count(ROBOTS) == 1
+
+
+def test_403_html_bot_challenge_triggers_host_level_hold():
+    cf_403 = Reply(
+        '<html><head><title>Just a moment...</title></head></html>',
+        status=403,
+        headers={"Content-Type": "text/html"},
+    )
+    fetcher, transport = wired({
+        HOME: cf_403,
+        OTHER: html_reply(page(body="behind wall")),
+    })
+    assert run(fetcher.fetch_webpage(HOME)) == (None, [])
+    assert mod.get_last_fetch_error()["type"] == "bot_challenge"
+    assert run(fetcher.fetch_webpage(OTHER)) == (None, [])
+    assert mod.get_last_fetch_error()["type"] == "refused"
+    assert OTHER not in transport.requests
+
+
+def test_binary_non_document_mime_rejected_before_body_read():
+    fetcher, transport = wired({
+        "https://example.com/archive.zip": Reply(
+            b"PK\x03\x04", headers={"Content-Type": "application/zip"}
+        ),
+        "https://example.com/blob": Reply(
+            b"\x00\x01\x02", headers={"Content-Type": "application/octet-stream"}
+        ),
+    })
+    assert run(fetcher.fetch_webpage("https://example.com/archive.zip")) == (None, [])
+    assert mod.get_last_fetch_error()["type"] == "binary_content"
+    assert run(fetcher.fetch_webpage("https://example.com/blob")) == (None, [])
+    assert mod.get_last_fetch_error()["type"] == "binary_content"
+
+
+def test_pdf_with_query_and_octet_stream_escapes_html_and_skips_links(monkeypatch):
+    monkeypatch.setattr(
+        mod, "extract_text_from_pdf",
+        lambda b: '<a href="https://evil.example/x">click</a> <script>alert(1)</script>',
+    )
+    uri = "https://example.com/docs/report.pdf?download=1"
+    fetcher, transport = wired({
+        uri: Reply(b"%PDF-1.4", headers={"Content-Type": "application/octet-stream"})
+    })
+    html, links = run(fetcher.fetch_webpage(uri, extract_links=True))
+    assert html is not None
+    assert "<script>" not in html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
+    assert links == []
+
+
+def test_in_memory_cache_adapts_link_shape_and_honours_ttl():
+    fetcher, transport = wired({
+        HOME: html_reply(page(extra='<a href="/a">Anchor A</a>'))
+    })
+    # First fetch caches plain URI strings
+    _, links_str = run(fetcher.fetch_webpage(HOME, extract_links=True, extract_anchor_text=False))
+    assert links_str == ["https://example.com/a"]
+    # Second fetch asks for anchor text dicts -> must adapt without crashing or refetching
+    before = len(transport.requests)
+    _, links_dict = run(fetcher.fetch_webpage(HOME, extract_links=True, extract_anchor_text=True))
+    assert links_dict == [{"uri": "https://example.com/a", "anchor_text": "Anchor A"}]
+    assert len(transport.requests) == before
+    # Expire cache TTL -> triggers fresh fetch
+    html_c, cached_links, _ = fetcher.page_cache[HOME]
+    fetcher.page_cache[HOME] = (html_c, cached_links, 0.0)
+    run(fetcher.fetch_webpage(HOME))
+    assert len(transport.requests) == before + 1
+
+
+def test_fetch_feeds_counts_404_attempts_against_max_sitemaps():
+    known = [f"https://example.com/missing-{i}.xml" for i in range(10)]
+    fetcher, transport = wired({})
+    feeds(fetcher, HOME, known=known, max_sitemaps=3)
+    assert len(transport.requests) == 3
+
+
+def test_head_invalid_content_length_returns_none_length():
+    fetcher, transport = wired({
+        BARE: Reply(headers={"Content-Type": "image/png", "Content-Length": "not-a-number"})
+    })
+    got = run(fetcher.check_media_uri(BARE, session=transport))
+    assert got is not None and got["content_length"] is None
+
+
+def test_oversize_html_body_is_rejected_by_streaming_cap(monkeypatch):
+    monkeypatch.setattr(mod, "MAX_HTML_BYTES", 100)
+    fetcher, transport = wired({HOME: html_reply("x" * 500)})
+    assert run(fetcher.fetch_webpage(HOME)) == (None, [])
+    assert mod.get_last_fetch_error()["type"] == "too_large"

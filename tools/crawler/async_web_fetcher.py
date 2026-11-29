@@ -11,17 +11,20 @@ Supports multiple crawl modes:
 - all: Uber crawl - text + all media, full domain slurp
 """
 
-import os
 import io
+import contextvars
 import hashlib
+import ipaddress
 import logging
 import asyncio
 import re
+import socket
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+from html import escape as html_escape
 from typing import Optional, Dict, List, Tuple, Set, Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 from email.utils import parsedate_to_datetime
 import threading
@@ -41,9 +44,11 @@ import time
 # imported unless the caller wants them.
 try:
     import aiohttp
+    import aiohttp.abc
+    import aiohttp.resolver
     import lxml.html
     from bs4 import BeautifulSoup
-    from miniuri import Uri
+    from miniuri import Uri  # noqa: F401
 except ImportError as e:  # pragma: no cover
     raise ImportError(
         "crawler module requires extras: aiohttp, lxml, "
@@ -269,17 +274,294 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-# Default crawl delay
+# Default crawl delay & safety caps
 DEFAULT_CRAWL_DELAY = 2.0
+MAX_CRAWL_DELAY = 30.0
+MAX_REDIRECTS = 5
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
-# Global last error storage (for error reporting without log parsing)
+# Bounded response body caps
+MAX_ROBOTS_BYTES = 500 * 1024          # 500 KiB (RFC 9309 §2.5)
+MAX_HTML_BYTES = 10 * 1024 * 1024      # 10 MiB for HTML, feeds, detail pages
+MAX_PDF_BYTES = 25 * 1024 * 1024       # 25 MiB for PDFs
+_CHUNK_SIZE = 65536
+
+# PDF extraction bounds
+MAX_PDF_PAGES = 200
+MAX_PDF_CHARS = 500_000
+
+# Obvious binary non-document MIME types rejected before reading body in fetch_webpage
+_BINARY_NON_DOCUMENT_MIMES = frozenset({
+    "application/octet-stream",
+    "application/zip",
+    "application/x-zip-compressed",
+    "application/x-tar",
+    "application/gzip",
+    "application/x-gzip",
+    "application/x-bzip2",
+    "application/x-xz",
+    "application/x-7z-compressed",
+    "application/x-rar-compressed",
+    "application/vnd.rar",
+    "application/x-iso9660-image",
+    "application/x-msdownload",
+    "application/x-dosexec",
+    "application/x-executable",
+    "application/x-mach-binary",
+    "application/x-elf",
+    "application/x-sharedlib",
+    "application/wasm",
+    "application/java-archive",
+    "application/vnd.android.package-archive",
+    "application/x-apple-diskimage",
+    "application/x-debian-package",
+    "application/x-rpm",
+})
+
+# SSRF / public-IP validation
+_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
+
+
+def is_public_ip(address: Any) -> bool:
+    """Return True iff *address* is a publicly routable unicast IP."""
+    try:
+        ip = ipaddress.ip_address(address)
+    except (ValueError, TypeError):
+        return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip in _NAT64_WELL_KNOWN or ip in _NAT64_LOCAL:
+            return False
+    return bool(
+        ip.is_global
+        and not (
+            ip.is_multicast
+            or ip.is_reserved
+            or ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_unspecified
+        )
+    )
+
+
+def _is_literal_ip(host: str) -> Optional[str]:
+    """If *host* is a literal IP (IPv4/IPv6/legacy numeric IPv4), return canonical IP string."""
+    if not host:
+        return None
+    h = host.strip("[]")
+    try:
+        return str(ipaddress.ip_address(h))
+    except ValueError:
+        pass
+    if ":" not in h:
+        try:
+            packed = socket.inet_aton(h)
+            return str(ipaddress.IPv4Address(packed))
+        except OSError:
+            pass
+    return None
+
+
+class _PublicOnlyResolver(aiohttp.abc.AbstractResolver):
+    """DNS resolver wrapper that rejects any non-public resolved IP (SSRF protection)."""
+
+    def __init__(self, inner: Optional[aiohttp.abc.AbstractResolver] = None) -> None:
+        if inner is None:
+            resolver_cls = getattr(aiohttp, "DefaultResolver", aiohttp.resolver.DefaultResolver)
+            inner = resolver_cls()
+        self._inner = inner
+
+    async def resolve(
+        self, host: str, port: int = 0, family: int = socket.AF_INET
+    ) -> List[Dict[str, Any]]:
+        results = await self._inner.resolve(host, port, family)
+        for entry in results:
+            ip_str = entry.get("host", "")
+            if not is_public_ip(ip_str):
+                raise aiohttp.ClientError(
+                    f"Blocked connection to non-public IP address: {ip_str} ({host})"
+                )
+        return results
+
+    async def close(self) -> None:
+        await self._inner.close()
+
+
+def _format_host(hostname: str) -> str:
+    """Lowercase hostname and re-bracket IPv6 literals for authority reconstruction."""
+    host = hostname.lower()
+    if ":" in host and not (host.startswith("[") and host.endswith("]")):
+        return f"[{host}]"
+    return host
+
+
+def _safe_port(parts) -> Optional[int]:
+    """Extract port from urlsplit result safely, returning None on invalid port."""
+    try:
+        return parts.port
+    except ValueError:
+        return None
+
+
+def _is_http_uri(uri: Any) -> bool:
+    """Return True iff *uri* is a syntactically valid http(s) URI with non-empty host and valid port."""
+    if not isinstance(uri, str) or not uri:
+        return False
+    if any(c in uri for c in ("\r", "\n", "\x00")):
+        return False
+    try:
+        parts = urlsplit(uri)
+        port = parts.port
+    except ValueError:
+        return False
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return False
+    if not parts.hostname:
+        return False
+    if port is not None and port == 0:
+        return False
+    return True
+
+
+def _is_public_uri(uri: Any, allow_private_ips: bool = False) -> bool:
+    """Validate http(s) scheme/host/port and reject non-public literal IPs unless allowed."""
+    if not _is_http_uri(uri):
+        return False
+    if allow_private_ips:
+        return True
+    host = (urlsplit(uri).hostname or "").lower()
+    literal = _is_literal_ip(host)
+    if literal is not None and not is_public_ip(literal):
+        return False
+    return True
+
+
+def _safe_urljoin(base: str, rel: str) -> Optional[str]:
+    """Resolve *rel* against *base*, returning None on malformed URIs."""
+    if not base or not rel:
+        return None
+    try:
+        return urljoin(base, rel)
+    except ValueError:
+        return None
+
+
+def _origin_of(uri: str) -> Optional[str]:
+    """Return canonical ``scheme://host[:port]`` for an http(s) URI, or None if invalid."""
+    if not _is_http_uri(uri):
+        return None
+    parts = urlsplit(uri)
+    scheme = parts.scheme.lower()
+    host = _format_host(parts.hostname)
+    port = _safe_port(parts)
+    if port is not None and not (
+        (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    ):
+        return f"{scheme}://{host}:{port}"
+    return f"{scheme}://{host}"
+
+
+def _get_header(headers: Any, name: str, default: Optional[str] = None) -> Optional[str]:
+    """Case-insensitive header lookup supporting both CIMultiDict and plain dicts."""
+    if not headers:
+        return default
+    val = headers.get(name)
+    if val is not None:
+        return val
+    target = name.lower()
+    for k, v in headers.items():
+        if k.lower() == target:
+            return v
+    return default
+
+
+def _parse_content_length(value: Optional[str]) -> Optional[int]:
+    """Parse Content-Length header safely; return None if absent, invalid, or negative."""
+    if value is None:
+        return None
+    s = str(value).strip()
+    if not s:
+        return None
+    try:
+        n = int(s)
+    except ValueError:
+        return None
+    return n if n >= 0 else None
+
+
+async def _read_bounded(response: Any, max_bytes: int) -> Optional[bytes]:
+    """Stream response body up to *max_bytes* bytes, returning None if exceeded."""
+    declared = _parse_content_length(
+        _get_header(getattr(response, "headers", None), "Content-Length")
+    )
+    if declared is not None and declared > max_bytes:
+        return None
+
+    content = getattr(response, "content", None)
+    iter_chunked = getattr(content, "iter_chunked", None)
+    if callable(iter_chunked):
+        buf = bytearray()
+        async for chunk in iter_chunked(_CHUNK_SIZE):
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                return None
+        return bytes(buf)
+
+    data = await response.read()
+    if len(data) > max_bytes:
+        return None
+    return data
+
+
+def _decode_bytes(raw: bytes, response: Any = None) -> str:
+    """Decode response bytes safely with errors='replace', never raising UnicodeDecodeError."""
+    charset = None
+    if response is not None:
+        try:
+            charset = getattr(response, "charset", None)
+        except Exception:
+            charset = None
+        if not charset:
+            ct = _get_header(getattr(response, "headers", None), "Content-Type") or ""
+            m = re.search(r"charset\s*=\s*['\"]?([A-Za-z0-9._-]+)", ct, re.IGNORECASE)
+            if m:
+                charset = m.group(1)
+    if charset:
+        try:
+            return raw.decode(charset, errors="replace")
+        except (LookupError, UnicodeDecodeError):
+            pass
+    return raw.decode("utf-8", errors="replace")
+
+
+# Global + task-isolated last error storage (for error reporting without log parsing)
 # Format: {'type': 'robots_txt'|'refused'|'http_error'|'bot_challenge'|'timeout'|'dns'|'ssl'|'unknown', 'details': str, 'uri': str}
-LAST_FETCH_ERROR = None
+_UNSET = object()
+_LAST_FETCH_ERROR_VAR: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "async_web_fetcher_last_fetch_error", default=_UNSET
+)
+LAST_FETCH_ERROR: Optional[Dict] = None
+
+
+def _set_last_fetch_error(error: Optional[Dict]) -> None:
+    """Record the last fetch error in both the task-local ContextVar and module global."""
+    global LAST_FETCH_ERROR
+    _LAST_FETCH_ERROR_VAR.set(error)
+    LAST_FETCH_ERROR = error
 
 
 def get_last_fetch_error() -> Optional[Dict]:
     """Get the last fetch error, if any."""
-    return LAST_FETCH_ERROR
+    val = _LAST_FETCH_ERROR_VAR.get()
+    if val is _UNSET:
+        return LAST_FETCH_ERROR
+    return val
 
 
 # A site's no, remembered for the whole process (every AsyncWebFetcher,
@@ -290,12 +572,40 @@ def get_last_fetch_error() -> Optional[Dict]:
 # site & fails as type 'refused'. We never work around a refusal.
 REFUSAL_HOLD_S = 600
 REFUSAL_MAX_S = 3600
+REFUSALS_MAX_ENTRIES = 4096
 _REFUSALS: Dict[str, Tuple[float, int, str]] = {}
 _REFUSALS_LOCK = threading.Lock()
 
 
 def _host_of(uri: str) -> str:
-    return (urlsplit(uri).hostname or "").lower()
+    if not uri:
+        return ""
+    try:
+        return (urlsplit(uri).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _refusal_uri_key(uri: str) -> str:
+    """Canonical URI key for refusal tracking (lowercase scheme/host, no default port or fragment)."""
+    if not uri:
+        return ""
+    cleaned = strip_uri_fragment(uri)
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return cleaned
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https") or not parts.hostname:
+        return cleaned
+    host = _format_host(parts.hostname)
+    port = _safe_port(parts)
+    netloc = host
+    if port is not None and not (
+        (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    ):
+        netloc = f"{netloc}:{port}"
+    return urlunsplit((scheme, netloc, parts.path, parts.query, ""))
 
 
 def _retry_after_s(value: Optional[str], now: float) -> Optional[float]:
@@ -304,10 +614,16 @@ def _retry_after_s(value: Optional[str], now: float) -> Optional[float]:
     if not value:
         return None
     value = str(value).strip()
-    if value.isdigit():
-        return float(value)
+    if value.isascii() and value.isdigit():
+        try:
+            return float(value)
+        except ValueError:
+            return None
     try:
-        return parsedate_to_datetime(value).timestamp() - now
+        dt = parsedate_to_datetime(value)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp() - now
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -318,25 +634,47 @@ def remember_refusal(uri: str, status: int, retry_after: Optional[str] = None,
     the site said no."""
     now = time.time() if now is None else now
     if challenge:
-        key, hold = "host:" + _host_of(uri), REFUSAL_HOLD_S
+        host = _host_of(uri)
+        if not host:
+            return
+        key, hold = "host:" + host, REFUSAL_HOLD_S
     elif status in (401, 403):
-        key, hold = "uri:" + uri, REFUSAL_HOLD_S
+        uri_key = _refusal_uri_key(uri)
+        if not uri_key:
+            return
+        key, hold = "uri:" + uri_key, REFUSAL_HOLD_S
     elif status in (429, 503):
+        host = _host_of(uri)
+        if not host:
+            return
         asked = _retry_after_s(retry_after, now)
-        key = "host:" + _host_of(uri)
+        key = "host:" + host
         hold = REFUSAL_HOLD_S if asked is None else asked
     else:
         return
     hold = min(max(hold, 1.0), REFUSAL_MAX_S)
     with _REFUSALS_LOCK:
+        if len(_REFUSALS) >= REFUSALS_MAX_ENTRIES:
+            expired = [k for k, (u, _, _) in _REFUSALS.items() if now >= u]
+            for k in expired:
+                _REFUSALS.pop(k, None)
+            while len(_REFUSALS) >= REFUSALS_MAX_ENTRIES:
+                _REFUSALS.pop(next(iter(_REFUSALS)), None)
         _REFUSALS[key] = (now + hold, status, challenge)
 
 
 def active_refusal(uri: str, now: Optional[float] = None) -> Optional[Dict]:
     """The fetch error for a uri still held by a site's no, or None."""
     now = time.time() if now is None else now
+    keys: List[str] = []
+    uri_key = _refusal_uri_key(uri)
+    if uri_key:
+        keys.append("uri:" + uri_key)
+    host = _host_of(uri)
+    if host:
+        keys.append("host:" + host)
     with _REFUSALS_LOCK:
-        for key in ("uri:" + uri, "host:" + _host_of(uri)):
+        for key in keys:
             until, status, challenge = _REFUSALS.get(key, (0.0, 0, ""))
             if now < until:
                 wait = int(until - now) + 1
@@ -366,13 +704,19 @@ def active_refusal(uri: str, now: Optional[float] = None) -> Optional[Dict]:
 # Challenge pages are small, so a large body is never read as one.
 BOT_CHALLENGE_MAX_BYTES = 262144
 BOT_CHALLENGES: Tuple[Tuple[str, "re.Pattern[str]"], ...] = (
-    ("Anubis", re.compile(r'id="anubis_challenge"')),
-    ("Cloudflare", re.compile(r'window\._cf_chl_opt\b|<title>Just a moment\.\.\.</title>')),
-    ("DDoS-Guard", re.compile(r'<title>DDoS-Guard</title>')),
-    ("Vercel", re.compile(r'<title>Vercel Security Checkpoint</title>')),
-    ("Sucuri", re.compile(r'<title>Sucuri WebSite Firewall')),
-    ("DataDome", re.compile(r'//(?:geo|ct)\.captcha-delivery\.com/')),
-    ("PerimeterX", re.compile(r'id="px-captcha"')),
+    ("Anubis", re.compile(r"""id\s*=\s*["']anubis_challenge["']""", re.IGNORECASE)),
+    ("Cloudflare", re.compile(
+        r"""<script\b[^>]*>[^<]*window\._cf_chl_opt\b|<title\b[^>]*>\s*Just a moment\.\.\.\s*</title>""",
+        re.IGNORECASE,
+    )),
+    ("DDoS-Guard", re.compile(r"""<title\b[^>]*>\s*DDoS-Guard\s*</title>""", re.IGNORECASE)),
+    ("Vercel", re.compile(r"""<title\b[^>]*>\s*Vercel Security Checkpoint\s*</title>""", re.IGNORECASE)),
+    ("Sucuri", re.compile(r"""<title\b[^>]*>\s*Sucuri WebSite Firewall""", re.IGNORECASE)),
+    ("DataDome", re.compile(
+        r"""<(?:script|iframe)\b[^>]*\bsrc\s*=\s*["'](?:https?:)?//(?:geo|ct)\.captcha-delivery\.com/""",
+        re.IGNORECASE,
+    )),
+    ("PerimeterX", re.compile(r"""id\s*=\s*["']px-captcha["']""", re.IGNORECASE)),
 )
 
 
@@ -394,7 +738,7 @@ def clear_refusals() -> None:
 
 def strip_uri_fragment(uri_str: str) -> str:
     """
-    Strip the fragment (#anchor) from a URI using miniuri.
+    Strip the fragment (#anchor) from a URI.
 
     Args:
         uri_str: URI that may contain a fragment
@@ -404,13 +748,57 @@ def strip_uri_fragment(uri_str: str) -> str:
     """
     if not uri_str:
         return uri_str
+    try:
+        parts = urlsplit(uri_str)
+    except ValueError:
+        return uri_str.split("#", 1)[0]
+    if not parts.scheme and not parts.netloc:
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, ""))
+    scheme = parts.scheme.lower()
+    if parts.hostname:
+        host = _format_host(parts.hostname)
+        port = _safe_port(parts)
+        netloc = host
+        if port is not None:
+            netloc = f"{netloc}:{port}"
+        if parts.username is not None:
+            userinfo = parts.username
+            if parts.password is not None:
+                userinfo = f"{userinfo}:{parts.password}"
+            netloc = f"{userinfo}@{netloc}"
+    else:
+        netloc = parts.netloc
+    return urlunsplit((scheme, netloc, parts.path, parts.query, ""))
 
-    uri = Uri(uri_str)
-    # Reconstruct URI without fragment
-    result = f"{uri.scheme}://{uri.authority}{uri.path or ''}"
-    if uri.query:
-        result += f"?{uri.query}"
-    return result
+
+def _normalize_crawl_uri(uri_str: str) -> str:
+    """Canonicalize an http(s) URI for visited/link-registry dedup:
+    strip fragment, lowercase scheme/host, drop default port, normalize empty path to '/'.
+    """
+    if not uri_str:
+        return uri_str
+    cleaned = strip_uri_fragment(uri_str)
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return cleaned
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https") or not parts.hostname:
+        return cleaned
+    host = _format_host(parts.hostname)
+    port = _safe_port(parts)
+    netloc = host
+    if port is not None and not (
+        (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    ):
+        netloc = f"{netloc}:{port}"
+    if parts.username is not None:
+        userinfo = parts.username
+        if parts.password is not None:
+            userinfo = f"{userinfo}:{parts.password}"
+        netloc = f"{userinfo}@{netloc}"
+    path = parts.path or "/"
+    return urlunsplit((scheme, netloc, path, parts.query, ""))
 
 
 def normalize_link(link) -> Tuple[str, str]:
@@ -436,15 +824,16 @@ def normalize_link(link) -> Tuple[str, str]:
 strip_uri_fragment = strip_uri_fragment
 
 
+# HTML Living Standard §4.2.5.3: the wire keyword is `url=`, not `uri=`.
 _META_REFRESH_URI_RE = re.compile(
-    r"""^\s*\d+\s*;\s*uri\s*=\s*['"]?([^'"\s>]+)""",
+    r"""^\s*\d+(?:\.\d+)?\s*[;,]\s*url\s*=\s*(?:'([^']+)'|"([^"]+)"|([^'"\s>]+))""",
     re.IGNORECASE,
 )
 
 
 def _extract_meta_refresh_uri(base_uri, http_equiv, content):
     """Return absolute URI from a ``<meta http-equiv="refresh" content="…">``
-    tag, or None. Case-insensitive on both http-equiv and the ``uri=`` key.
+    tag, or None. Case-insensitive on both http-equiv and the ``url=`` key.
     Handles quoted and bare URIs. Used to recover redirect targets that
     the server delivers as HTML (200 OK) instead of an HTTP 301/302 —
     e.g. Caddy `root` static-page setups (unturf.com root page).
@@ -456,11 +845,13 @@ def _extract_meta_refresh_uri(base_uri, http_equiv, content):
     m = _META_REFRESH_URI_RE.match(content)
     if not m:
         return None
-    target = strip_uri_fragment(urljoin(base_uri, m.group(1).strip()))
-    parsed = Uri(target)
-    if parsed.scheme not in ("http", "https"):
+    raw_target = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+    if not raw_target:
         return None
-    return target
+    joined = _safe_urljoin(base_uri, raw_target)
+    if not joined or not _is_http_uri(joined):
+        return None
+    return strip_uri_fragment(joined)
 
 
 def extract_page_links(html, base_uri, extract_anchor_text=False):
@@ -503,19 +894,23 @@ def extract_page_links(html, base_uri, extract_anchor_text=False):
 
     for a_tag in doc.iter("a"):
         href = a_tag.get("href")
-        if not href or href.startswith(("javascript:", "#")):
+        if not href:
             continue
-        rel = (a_tag.get("rel") or "").split()
+        href_stripped = href.strip()
+        if not href_stripped or href_stripped.lower().startswith(("javascript:", "#")):
+            continue
+        rel = {r.lower() for r in (a_tag.get("rel") or "").split()}
         if "nofollow" in rel:
             continue
-        absolute_uri = strip_uri_fragment(urljoin(base_uri, href))
-        parsed = Uri(absolute_uri)
-        if parsed.scheme in ("http", "https"):
-            if extract_anchor_text:
-                anchor = (a_tag.text_content() or "").strip()
-                result.append({"uri": absolute_uri, "anchor_text": anchor})
-            else:
-                result.append(absolute_uri)
+        joined = _safe_urljoin(base_uri, href_stripped)
+        if not joined or not _is_http_uri(joined):
+            continue
+        absolute_uri = strip_uri_fragment(joined)
+        if extract_anchor_text:
+            anchor = " ".join((a_tag.text_content() or "").split())
+            result.append({"uri": absolute_uri, "anchor_text": anchor})
+        else:
+            result.append(absolute_uri)
     return result
 
 
@@ -536,21 +931,25 @@ def _extract_page_links_bs4(html, base_uri, extract_anchor_text=False):
             result.append(target)
     for a_tag in soup.find_all("a", href=True):
         href = a_tag["href"]
-        if href.startswith(("javascript:", "#")):
+        if not href:
+            continue
+        href_stripped = href.strip()
+        if not href_stripped or href_stripped.lower().startswith(("javascript:", "#")):
             continue
         rel = a_tag.get("rel", [])
         if isinstance(rel, str):
             rel = rel.split()
-        if "nofollow" in rel:
+        if "nofollow" in {r.lower() for r in rel}:
             continue
-        absolute_uri = strip_uri_fragment(urljoin(base_uri, href))
-        parsed = Uri(absolute_uri)
-        if parsed.scheme in ("http", "https"):
-            if extract_anchor_text:
-                anchor_text = a_tag.get_text(strip=True)
-                result.append({"uri": absolute_uri, "anchor_text": anchor_text})
-            else:
-                result.append(absolute_uri)
+        joined = _safe_urljoin(base_uri, href_stripped)
+        if not joined or not _is_http_uri(joined):
+            continue
+        absolute_uri = strip_uri_fragment(joined)
+        if extract_anchor_text:
+            anchor_text = " ".join(a_tag.get_text(" ").split())
+            result.append({"uri": absolute_uri, "anchor_text": anchor_text})
+        else:
+            result.append(absolute_uri)
     return result
 
 
@@ -570,11 +969,29 @@ def extract_text_from_pdf(pdf_bytes: bytes) -> Optional[str]:
 
     try:
         reader = PdfReader(io.BytesIO(pdf_bytes))
-        text_parts = []
-        for page in reader.pages:
+        if getattr(reader, "is_encrypted", False):
+            try:
+                decrypted = reader.decrypt("")
+            except Exception:
+                return None
+            if not decrypted:
+                return None
+        text_parts: List[str] = []
+        total_chars = 0
+        for idx, page in enumerate(reader.pages):
+            if idx >= MAX_PDF_PAGES:
+                break
             page_text = page.extract_text()
             if page_text:
+                remaining = MAX_PDF_CHARS - total_chars
+                if remaining <= 0:
+                    break
+                if len(page_text) > remaining:
+                    page_text = page_text[:remaining]
                 text_parts.append(page_text)
+                total_chars += len(page_text)
+                if total_chars >= MAX_PDF_CHARS:
+                    break
         if text_parts:
             return "\n\n".join(text_parts)
         return None
@@ -586,34 +1003,81 @@ def extract_text_from_pdf(pdf_bytes: bytes) -> Optional[str]:
 def clear_last_fetch_error():
     """Clear the last fetch error."""
     global LAST_FETCH_ERROR
+    _LAST_FETCH_ERROR_VAR.set(_UNSET)
     LAST_FETCH_ERROR = None
 
 
-async def fetch_robots_txt(uri: str, user_agent: str = "uncloseai.com/1.42") -> Optional[str]:
+async def fetch_robots_txt(
+    uri: str,
+    user_agent: str = "uncloseai.com/1.42",
+    allow_private_ips: bool = False,
+) -> Optional[str]:
     """
     Fetch raw robots.txt content for analysis and error reporting.
 
     Args:
         uri: Any URI on the domain (robots.txt will be fetched from root)
         user_agent: User agent string
+        allow_private_ips: Allow private/loopback IP targets (default False)
 
     Returns:
         Raw robots.txt content or None if not available
     """
-    parsed = Uri(uri)
-    robots_uri = f"{parsed.scheme}://{parsed.hostname}/robots.txt"
+    if not _is_public_uri(uri, allow_private_ips):
+        return None
+    origin = _origin_of(uri)
+    if not origin:
+        return None
+    current_uri = f"{origin}/robots.txt"
 
+    resolver = None
+    connector = None
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(
-                robots_uri,
-                headers={"User-Agent": user_agent},
-                timeout=aiohttp.ClientTimeout(total=5)
-            ) as response:
-                if response.status == 200:
-                    return await response.text()
+        if not allow_private_ips:
+            resolver = _PublicOnlyResolver()
+            connector = aiohttp.TCPConnector(resolver=resolver)
+            session = aiohttp.ClientSession(connector=connector)
+            if getattr(session, "connector", None) is not connector:
+                await connector.close()
+                await resolver.close()
+                connector = None
+                resolver = None
+        else:
+            session = aiohttp.ClientSession()
+
+        async with session:
+            for _ in range(MAX_REDIRECTS + 1):
+                if not _is_public_uri(current_uri, allow_private_ips):
+                    return None
+                async with session.get(
+                    current_uri,
+                    headers={"User-Agent": user_agent},
+                    timeout=aiohttp.ClientTimeout(total=5),
+                    allow_redirects=False,
+                ) as response:
+                    if response.status in _REDIRECT_STATUSES:
+                        location = _get_header(response.headers, "Location")
+                        if not location:
+                            return None
+                        next_uri = _safe_urljoin(current_uri, location)
+                        if not next_uri or not _is_public_uri(next_uri, allow_private_ips):
+                            return None
+                        current_uri = next_uri
+                        continue
+                    if response.status == 200:
+                        raw = await _read_bounded(response, MAX_ROBOTS_BYTES)
+                        if raw is None:
+                            return None
+                        return _decode_bytes(raw, response)
+                    return None
     except Exception as e:
         logger.warning(f"Could not fetch robots.txt for error analysis: {e}")
+    finally:
+        if resolver is not None:
+            try:
+                await resolver.close()
+            except Exception:
+                pass
 
     return None
 
@@ -630,8 +1094,10 @@ def analyze_robots_txt_blocking(robots_txt: str, blocked_uri: str, user_agent: s
     Returns:
         Human-readable explanation of the blocking rule
     """
-    parsed = Uri(blocked_uri)
-    path = parsed.path or "/"
+    try:
+        path = urlsplit(blocked_uri).path or "/"
+    except ValueError:
+        path = "/"
 
     # Parse robots.txt manually for detailed analysis
     lines = robots_txt.strip().split('\n')
@@ -677,7 +1143,7 @@ def analyze_robots_txt_blocking(robots_txt: str, blocked_uri: str, user_agent: s
 
         return result
     elif all_rules:
-        return f"Blocked by robots.txt (exact rule unclear). Rules found:\n" + "\n".join(f"  • `{r}`" for r in all_rules[:10])
+        return "Blocked by robots.txt (exact rule unclear). Rules found:\n" + "\n".join(f"  • `{r}`" for r in all_rules[:10])
     else:
         return "Blocked by robots.txt (no matching disallow rule found - may be a catch-all)"
 
@@ -689,10 +1155,14 @@ def get_media_type_from_extension(uri: str) -> Optional[str]:
     Returns:
         'image', 'video', 'audio', 'code', 'font', 'style', or None
     """
-    parsed = Uri(uri)
-    if not parsed.path:
+    if not uri:
         return None
-    path = parsed.path.lower()
+    try:
+        path = (urlsplit(uri).path or "").lower()
+    except ValueError:
+        return None
+    if not path:
+        return None
 
     # Check for extension match
     for ext in IMAGE_EXTENSIONS:
@@ -849,16 +1319,21 @@ class _MediaCollector:
             title: str = None, width: int = None, height: int = None,
             element=None, detail_page_uri: str = None) -> None:
         """Record one media item, unless it is already held."""
+        if not uri:
+            return
+        uri = uri.strip()
         if not uri or uri in self.seen_uris:
             return
-        if uri.startswith('data:'):
+        if uri.lower().startswith('data:'):
             # Inline bytes are already in hand: nothing to fetch, and
             # the string itself can run to megabytes.
             return
 
         # Dedup on the RESOLVED address: the same file linked relatively
         # in one place and absolutely in another is one file.
-        absolute_uri = urljoin(self.base_uri, uri)
+        absolute_uri = _safe_urljoin(self.base_uri, uri)
+        if not absolute_uri or not _is_http_uri(absolute_uri):
+            return
         if absolute_uri in self.seen_uris:
             return
         self.seen_uris.add(absolute_uri)
@@ -926,7 +1401,8 @@ class _MediaCollector:
         the full-size image, which resolve_canonical_image then follows.
         """
         if detail_page_uri:
-            return urljoin(self.base_uri, detail_page_uri)
+            resolved = _safe_urljoin(self.base_uri, detail_page_uri)
+            return resolved if (resolved and _is_http_uri(resolved)) else None
         if not element:
             return None
 
@@ -934,15 +1410,20 @@ class _MediaCollector:
         if not parent_link:
             return None
 
-        href = parent_link.get('href', '')
-        # A link straight to an image IS the full-res: no page to visit.
-        if not href or get_media_type_from_extension(href):
+        href = (parent_link.get('href') or '').strip()
+        if not href:
             return None
 
-        resolved = urljoin(self.base_uri, href)
+        resolved = _safe_urljoin(self.base_uri, href)
+        if not resolved or not _is_http_uri(resolved):
+            return None
+        # A link straight to an image IS the full-res: no page to visit.
+        if get_media_type_from_extension(resolved):
+            return None
+
         # Following an offsite link would walk the crawl off the domain
         # it was pointed at.
-        if Uri(self.base_uri).hostname != Uri(resolved).hostname:
+        if _host_of(self.base_uri) != _host_of(resolved):
             return None
         return resolved
 
@@ -953,16 +1434,50 @@ def _pixels(value) -> Optional[int]:
     None when it isn't one: "100%" and "auto" are CSS, and storing them
     as pixel counts poisons any size filtering downstream.
     """
-    return int(value) if value and value.isdigit() else None
+    if not value:
+        return None
+    s = str(value).strip()
+    return int(s) if s.isascii() and s.isdigit() else None
 
 
 def _srcset_uris(srcset: str) -> List[str]:
-    """The addresses in a srcset, without their size descriptors."""
-    uris = []
-    for entry in srcset.split(','):
-        entry = entry.strip()
-        if entry:
-            uris.append(entry.split()[0])
+    """The addresses in a srcset, without their size descriptors.
+
+    Follows HTML Living Standard §4.8.4.3.7 so URLs containing commas
+    (e.g. CDN transform parameters or data: URIs) are not shattered.
+    """
+    if not srcset:
+        return []
+    uris: List[str] = []
+    i = 0
+    n = len(srcset)
+    while i < n:
+        while i < n and (srcset[i].isspace() or srcset[i] == ','):
+            i += 1
+        if i >= n:
+            break
+        start = i
+        while i < n and not srcset[i].isspace():
+            i += 1
+        url_token = srcset[start:i]
+        if url_token.endswith(','):
+            candidate = url_token.rstrip(',')
+            if candidate:
+                uris.append(candidate)
+            continue
+        if url_token:
+            uris.append(url_token)
+        in_parens = False
+        while i < n:
+            ch = srcset[i]
+            if ch == '(':
+                in_parens = True
+            elif ch == ')':
+                in_parens = False
+            elif ch == ',' and not in_parens:
+                i += 1
+                break
+            i += 1
     return uris
 
 
@@ -1007,24 +1522,27 @@ def _collect_picture_sources(soup, add) -> None:
                 add(candidate, 'image')
 
 
-def _collect_video_tags(soup, add, collect_images: bool) -> None:
+def _collect_video_tags(soup, add, collect_images: bool,
+                        collect_videos: bool = True) -> None:
     """<video>: src, poster still, and nested <source> elements."""
     for video in soup.find_all('video'):
         title = video.get('title', '')
 
-        src = video.get('src')
-        if src:
-            add(src, 'video', title=title, element=video)
+        if collect_videos:
+            src = video.get('src')
+            if src:
+                add(src, 'video', title=title, element=video)
 
         # The poster is a still frame — an image asset, not a video.
         poster = video.get('poster')
         if poster and collect_images:
             add(poster, 'image', title=f"Video poster: {title}", element=video)
 
-        for source in video.find_all('source'):
-            src = source.get('src')
-            if src:
-                add(src, 'video', title=title)
+        if collect_videos:
+            for source in video.find_all('source'):
+                src = source.get('src')
+                if src:
+                    add(src, 'video', title=title)
 
 
 def _collect_audio_tags(soup, add) -> None:
@@ -1047,32 +1565,45 @@ def _collect_audio_tags(soup, add) -> None:
 _ALWAYS_COLLECTED = ('code', 'font', 'style')
 
 
-def _collect_media_links(soup, add, wanted) -> None:
+def _collect_media_links(soup, add, wanted, base_uri: str = "") -> None:
     """<a href> pointing at a media / code / font / style file."""
     for a in soup.find_all('a', href=True):
-        href = a['href']
-        media_type = get_media_type_from_extension(href)
+        href = (a['href'] or '').strip()
+        if not href:
+            continue
+        resolved = _safe_urljoin(base_uri, href) if base_uri else href
+        if not resolved:
+            continue
+        media_type = get_media_type_from_extension(resolved)
         if media_type in wanted or media_type in _ALWAYS_COLLECTED:
-            add(href, media_type, alt_text=a.get_text(strip=True)[:100])
+            add(resolved, media_type, alt_text=a.get_text(strip=True)[:100])
 
 
-def _collect_link_rel(soup, add) -> None:
+def _collect_link_rel(soup, add, base_uri: str = "") -> None:
     """<link>: stylesheets and preloaded fonts/styles."""
     for link in soup.find_all('link', href=True):
-        href = link.get('href')
+        href = (link.get('href') or '').strip()
+        if not href:
+            continue
         rel = link.get('rel', [])
-        as_attr = link.get('as', '')
+        if isinstance(rel, str):
+            rel = rel.split()
+        rel_lower = {r.lower() for r in rel}
+        as_attr = (link.get('as') or '').strip().lower()
 
-        if 'stylesheet' in rel:
+        if 'stylesheet' in rel_lower:
             add(href, 'style', alt_text='stylesheet')
-        elif 'preload' in rel and as_attr == 'font':
+        elif 'preload' in rel_lower and as_attr == 'font':
             add(href, 'font', alt_text='preload font')
-        elif 'preload' in rel and as_attr == 'style':
+        elif 'preload' in rel_lower and as_attr == 'style':
             add(href, 'style', alt_text='preload style')
         else:
-            media_type = get_media_type_from_extension(href)
+            resolved = _safe_urljoin(base_uri, href) if base_uri else href
+            if not resolved:
+                continue
+            media_type = get_media_type_from_extension(resolved)
             if media_type in ('font', 'style'):
-                add(href, media_type, alt_text=f'link {media_type}')
+                add(resolved, media_type, alt_text=f'link {media_type}')
 
 
 def _collect_scripts(soup, add) -> None:
@@ -1086,20 +1617,30 @@ def _collect_scripts(soup, add) -> None:
 # `url(` is CSS syntax, not one of our identifiers — the url->uri
 # convention stops at the wire. Spelled `uri(` these patterns matched no
 # real stylesheet and the extraction was silently dead.
-_FONT_FACE_PATTERN = re.compile(
-    r'@font-face\s*\{[^}]*url\(["\']?([^"\')\s]+)["\']?\)',
-    re.IGNORECASE | re.DOTALL)
+# Two-step linear scan avoids quadratic backtracking on unclosed blocks
+# and captures every `url(...)` inside a multi-source @font-face rule.
+_FONT_FACE_BLOCK_PATTERN = re.compile(
+    r'@font-face\s*\{([^{}]*)\}',
+    re.IGNORECASE,
+)
+_CSS_URL_PATTERN = re.compile(
+    r'url\(\s*["\']?([^"\')\s]+)["\']?\s*\)',
+    re.IGNORECASE,
+)
 _BACKGROUND_PATTERN = re.compile(
-    r'background(?:-image)?\s*:\s*url\(["\']?([^"\')\s]+)["\']?\)',
-    re.IGNORECASE)
+    r'background(?:-image)?\s*:\s*url\(\s*["\']?([^"\')\s]+)["\']?\s*\)',
+    re.IGNORECASE,
+)
 
 
 def _collect_font_faces(soup, add) -> None:
     """@font-face src declarations in <style> blocks."""
     for style_tag in soup.find_all('style'):
-        if style_tag.string:
-            for match in _FONT_FACE_PATTERN.findall(style_tag.string):
-                add(match, 'font', alt_text='font-face')
+        css = style_tag.string or style_tag.get_text()
+        if css:
+            for block in _FONT_FACE_BLOCK_PATTERN.findall(css):
+                for match in _CSS_URL_PATTERN.findall(block):
+                    add(match, 'font', alt_text='font-face')
 
 
 def _collect_css_backgrounds(soup, add) -> None:
@@ -1109,8 +1650,9 @@ def _collect_css_backgrounds(soup, add) -> None:
             add(match, 'image')
 
     for style_tag in soup.find_all('style'):
-        if style_tag.string:
-            for match in _BACKGROUND_PATTERN.findall(style_tag.string):
+        css = style_tag.string or style_tag.get_text()
+        if css:
+            for match in _BACKGROUND_PATTERN.findall(css):
                 add(match, 'image')
 
 
@@ -1213,16 +1755,16 @@ def extract_media_from_html(html: str, base_uri: str,
     if collect_images:
         _collect_img_tags(soup, add)
         _collect_picture_sources(soup, add)
-    if collect_videos:
-        _collect_video_tags(soup, add, collect_images)
+    if collect_videos or collect_images:
+        _collect_video_tags(soup, add, collect_images, collect_videos)
     if collect_audio:
         _collect_audio_tags(soup, add)
 
     wanted = frozenset(kind for kind, on in (('image', collect_images),
                                              ('video', collect_videos),
                                              ('audio', collect_audio)) if on)
-    _collect_media_links(soup, add, wanted)
-    _collect_link_rel(soup, add)
+    _collect_media_links(soup, add, wanted, base_uri)
+    _collect_link_rel(soup, add, base_uri)
     _collect_scripts(soup, add)
     _collect_font_faces(soup, add)
     if collect_images:
@@ -1258,38 +1800,42 @@ def discover_feeds(html: str, base_uri: str) -> List[str]:
     - <link rel="sitemap" href="...">
     - Common sitemap locations: /sitemap.xml, /sitemap_index.xml
     """
-    feeds = []
+    feeds: List[str] = []
     soup = BeautifulSoup(html, 'html.parser')
 
-    # RSS/Atom feeds from link tags
-    for link in soup.find_all('link', rel='alternate'):
-        link_type = link.get('type', '')
-        href = link.get('href', '')
-        if href and ('rss' in link_type or 'atom' in link_type):
-            feeds.append(urljoin(base_uri, href))
-
-    # Sitemap from link tag
-    for link in soup.find_all('link', rel='sitemap'):
-        href = link.get('href', '')
-        if href:
-            feeds.append(urljoin(base_uri, href))
+    # RSS/Atom feeds and sitemaps from <link> tags (case-insensitive rel/type)
+    for link in soup.find_all('link', href=True):
+        rel = link.get('rel') or []
+        if isinstance(rel, str):
+            rel = rel.split()
+        rel_lower = {r.lower() for r in rel}
+        link_type = (link.get('type') or '').lower()
+        href = (link.get('href') or '').strip()
+        if not href:
+            continue
+        resolved = _safe_urljoin(base_uri, href)
+        if not resolved or not _is_http_uri(resolved):
+            continue
+        if 'alternate' in rel_lower and ('rss' in link_type or 'atom' in link_type):
+            if resolved not in feeds:
+                feeds.append(resolved)
+        elif 'sitemap' in rel_lower:
+            if resolved not in feeds:
+                feeds.append(resolved)
 
     # Common sitemap locations
-    parsed = Uri(base_uri)
-    base = f"{parsed.scheme}://{parsed.hostname}"
-    if parsed.port and parsed.port not in (80, 443):
-        base += f":{parsed.port}"
-
-    common_sitemaps = [
-        '/sitemap.xml',
-        '/sitemap_index.xml',
-        '/sitemap-index.xml',
-        '/sitemaps.xml',
-    ]
-    for path in common_sitemaps:
-        sitemap_uri = base + path
-        if sitemap_uri not in feeds:
-            feeds.append(sitemap_uri)
+    base = _origin_of(base_uri)
+    if base:
+        common_sitemaps = [
+            '/sitemap.xml',
+            '/sitemap_index.xml',
+            '/sitemap-index.xml',
+            '/sitemaps.xml',
+        ]
+        for path in common_sitemaps:
+            sitemap_uri = base + path
+            if sitemap_uri not in feeds:
+                feeds.append(sitemap_uri)
 
     return feeds
 
@@ -1305,13 +1851,15 @@ def parse_rss(xml_content: str, base_uri: str) -> List[FeedItem]:
             pub_date = item.find('pubDate')
 
             if link:
-                uri = link.get_text().strip() if link.get_text() else link.get('href', '')
+                uri = link.get_text().strip() if link.get_text() else (link.get('href') or '').strip()
                 if uri:
-                    items.append(FeedItem(
-                        uri=urljoin(base_uri, uri),
-                        title=title.get_text().strip() if title else None,
-                        published=pub_date.get_text().strip() if pub_date else None,
-                    ))
+                    resolved = _safe_urljoin(base_uri, uri)
+                    if resolved and _is_http_uri(resolved):
+                        items.append(FeedItem(
+                            uri=resolved,
+                            title=title.get_text().strip() if title else None,
+                            published=pub_date.get_text().strip() if pub_date else None,
+                        ))
     except Exception as e:
         logger.debug(f"RSS parse error: {e}")
     return items
@@ -1323,23 +1871,35 @@ def parse_atom(xml_content: str, base_uri: str) -> List[FeedItem]:
     try:
         soup = BeautifulSoup(xml_content, 'xml')
         for entry in soup.find_all('entry'):
-            # Atom uses <link href="..."> or <link>uri</link>
-            link = entry.find('link')
+            # Atom uses <link href="..."> or <link>uri</link>; prefer rel="alternate"
+            # (RFC 4287 §4.2.7.2: omitted rel defaults to "alternate").
+            links = entry.find_all('link')
+            chosen = None
+            for lk in links:
+                rel = (lk.get('rel') or 'alternate').strip().lower()
+                if rel == 'alternate':
+                    chosen = lk
+                    break
+            if chosen is None and links:
+                chosen = links[0]
+
             title = entry.find('title')
             published = entry.find('published')
             updated = entry.find('updated')
 
             uri = None
-            if link:
-                uri = link.get('href') or link.get_text().strip()
+            if chosen:
+                uri = (chosen.get('href') or chosen.get_text() or '').strip()
 
             if uri:
-                items.append(FeedItem(
-                    uri=urljoin(base_uri, uri),
-                    title=title.get_text().strip() if title else None,
-                    published=published.get_text().strip() if published else None,
-                    updated=updated.get_text().strip() if updated else None,
-                ))
+                resolved = _safe_urljoin(base_uri, uri)
+                if resolved and _is_http_uri(resolved):
+                    items.append(FeedItem(
+                        uri=resolved,
+                        title=title.get_text().strip() if title else None,
+                        published=published.get_text().strip() if published else None,
+                        updated=updated.get_text().strip() if updated else None,
+                    ))
     except Exception as e:
         logger.debug(f"Atom parse error: {e}")
     return items
@@ -1361,7 +1921,12 @@ def parse_sitemap(xml_content: str, base_uri: str) -> Tuple[List[FeedItem], List
         for sitemap in soup.find_all('sitemap'):
             loc = sitemap.find('loc')
             if loc:
-                sub_sitemaps.append(loc.get_text().strip())
+                raw_loc = loc.get_text().strip()
+                if not raw_loc:
+                    continue
+                resolved = _safe_urljoin(base_uri, raw_loc)
+                if resolved and _is_http_uri(resolved):
+                    sub_sitemaps.append(resolved)
 
         # Regular sitemap URIs.
         #
@@ -1377,10 +1942,21 @@ def parse_sitemap(xml_content: str, base_uri: str) -> Tuple[List[FeedItem], List
 
             if loc:
                 uri = loc.get_text().strip()
+                if not uri:
+                    continue
+                resolved = _safe_urljoin(base_uri, uri)
+                if not resolved or not _is_http_uri(resolved):
+                    continue
+                prio_val = 0.5
+                if priority:
+                    try:
+                        prio_val = float(priority.get_text().strip())
+                    except ValueError:
+                        prio_val = 0.5
                 items.append(FeedItem(
-                    uri=urljoin(base_uri, uri),
+                    uri=resolved,
                     updated=lastmod.get_text().strip() if lastmod else None,
-                    priority=float(priority.get_text().strip()) if priority else 0.5,
+                    priority=prio_val,
                 ))
     except Exception as e:
         logger.debug(f"Sitemap parse error: {e}")
@@ -1394,14 +1970,16 @@ def parse_feed(content: str, uri: str) -> Tuple[List[FeedItem], List[str]]:
     Returns:
         Tuple of (items, sub_feeds) - sub_feeds for sitemap indexes
     """
-    content_lower = content[:1000].lower()
+    if not content:
+        return [], []
+    head = content[:65536].lower()
 
-    if '<urlset' in content_lower or '<sitemapindex' in content_lower:
+    if re.search(r'<(?:\w+:)?(?:urlset|sitemapindex)(?:[\s>/]|$)', head):
         return parse_sitemap(content, uri)
-    elif '<feed' in content_lower:
-        return parse_atom(content, uri), []
-    elif '<rss' in content_lower or '<channel' in content_lower:
+    elif re.search(r'<(?:\w+:)?(?:rss|channel)(?:[\s>/]|$)', head):
         return parse_rss(content, uri), []
+    elif re.search(r'<(?:\w+:)?feed(?:[\s>/]|$)', head):
+        return parse_atom(content, uri), []
     else:
         logger.debug(f"Unknown feed format: {uri}")
         return [], []
@@ -1482,16 +2060,24 @@ def _canonical_by_parent_path(soup, detail_page_uri, thumbnail_uri):
     The detail page is a view OF a resource, so the resource itself is
     the full-res image.
     """
-    detail_parsed = Uri(detail_page_uri)
-    path_segments = detail_parsed.path.rstrip('/').split('/')
+    origin = _origin_of(detail_page_uri)
+    if not origin:
+        return None
+    try:
+        detail_path = urlsplit(detail_page_uri).path or ""
+    except ValueError:
+        return None
+    path_segments = detail_path.rstrip('/').split('/')
     if len(path_segments) <= 1:
         return None
 
     parent_path = '/'.join(path_segments[:-1])
-    parent_uri = f"{detail_parsed.scheme}://{detail_parsed.hostname}{parent_path}"
+    parent_uri = f"{origin}{parent_path}"
 
     for img in soup.find_all('img', src=True):
-        full_src = urljoin(detail_page_uri, img.get('src', ''))
+        full_src = _safe_urljoin(detail_page_uri, img.get('src', ''))
+        if not full_src:
+            continue
         if full_src == parent_uri or full_src.rstrip('/') == parent_uri:
             if full_src != thumbnail_uri:
                 return full_src
@@ -1505,11 +2091,11 @@ def _canonical_by_versioned_link(soup, detail_page_uri, thumbnail_uri=None):
     A same-host address with params but no image extension is taken too:
     that is the shape of a render/download endpoint.
     """
-    detail_parsed = Uri(detail_page_uri)
+    detail_host = _host_of(detail_page_uri)
 
     for a_tag in soup.find_all('a', href=True):
-        full_href = urljoin(detail_page_uri, a_tag.get('href', ''))
-        if '?' not in full_href:
+        full_href = _safe_urljoin(detail_page_uri, a_tag.get('href', ''))
+        if not full_href or '?' not in full_href:
             continue
         if not a_tag.find('img'):
             continue
@@ -1517,8 +2103,8 @@ def _canonical_by_versioned_link(soup, detail_page_uri, thumbnail_uri=None):
         if get_media_type_from_extension(full_href) == 'image':
             return full_href
 
-        href_parsed = Uri(full_href)
-        if href_parsed.hostname == detail_parsed.hostname or not href_parsed.hostname:
+        href_host = _host_of(full_href)
+        if href_host == detail_host or not href_host:
             return full_href
     return None
 
@@ -1529,8 +2115,8 @@ def _canonical_by_download_link(soup, detail_page_uri, thumbnail_uri=None):
         href = a_tag.get('href', '')
         if not href:
             continue
-        full_href = urljoin(detail_page_uri, href)
-        if get_media_type_from_extension(full_href) == 'image':
+        full_href = _safe_urljoin(detail_page_uri, href)
+        if full_href and get_media_type_from_extension(full_href) == 'image':
             return full_href
     return None
 
@@ -1542,19 +2128,28 @@ def _canonical_by_shared_path(soup, detail_page_uri, thumbnail_uri):
     path structure suggests the same underlying resource, but only
     suggests it.
     """
-    detail_parsed = Uri(detail_page_uri)
-    detail_parts = detail_parsed.path.rstrip('/').split('/')
+    try:
+        detail_parsed = urlsplit(detail_page_uri)
+    except ValueError:
+        return None
+    detail_host = (detail_parsed.hostname or "").lower()
+    if not detail_host:
+        return None
+    detail_parts = (detail_parsed.path or "").rstrip('/').split('/')
 
     for img in soup.find_all('img', src=True):
-        full_src = urljoin(detail_page_uri, img.get('src', ''))
-        if full_src == thumbnail_uri:
+        full_src = _safe_urljoin(detail_page_uri, img.get('src', ''))
+        if not full_src or full_src == thumbnail_uri:
             continue
 
-        img_parsed = Uri(full_src)
-        if img_parsed.hostname != detail_parsed.hostname:
+        try:
+            img_parsed = urlsplit(full_src)
+        except ValueError:
+            continue
+        if (img_parsed.hostname or "").lower() != detail_host:
             continue
 
-        img_parts = img_parsed.path.rstrip('/').split('/')
+        img_parts = (img_parsed.path or "").rstrip('/').split('/')
         common = sum(1 for d, i in zip(detail_parts, img_parts) if d == i)
         if common >= 2:
             return full_src
@@ -1621,8 +2216,8 @@ def parse_detail_page(html: str, detail_page_uri: str, thumbnail_uri: str,
     # back. Resolve before the thumbnail comparison too, so a relative
     # spelling of the thumbnail cannot slip past it.
     if not canonical_uri and result['og_image']:
-        og_uri = urljoin(detail_page_uri, result['og_image'])
-        if og_uri != thumbnail_uri:
+        og_uri = _safe_urljoin(detail_page_uri, result['og_image'])
+        if og_uri and _is_http_uri(og_uri) and og_uri != thumbnail_uri:
             canonical_uri = og_uri
 
     result['canonical_uri'] = canonical_uri
@@ -1685,6 +2280,14 @@ def _log_top_candidates(candidates: List[Dict], depth: int) -> None:
             logger.info(f"  {i}. [{link['combined_score']:.1f}] {link['uri']} ({link['domain']}, keyword={link['link_score']:.1f})")
 
 
+# Robots & page cache bounds
+ROBOTS_TTL_S = 86400.0
+ROBOTS_UNREACHABLE_TTL_S = 120.0
+ROBOTS_MAX_ORIGINS = 1024
+PAGE_CACHE_TTL_S = 300.0
+PAGE_CACHE_MAX_ENTRIES = 256
+
+
 class AsyncWebFetcher:
     """
     Async web fetcher that respects robots.txt and crawl delays.
@@ -1695,11 +2298,13 @@ class AsyncWebFetcher:
         self,
         user_agent: str = "uncloseai.com/1.42 (ethical web crawler; +https://uncloseai.com)",
         default_crawl_delay: float = DEFAULT_CRAWL_DELAY,
-        fast_mode: bool = False
+        fast_mode: bool = False,
+        allow_private_ips: bool = False,
     ):
         self.user_agent = user_agent
         self.default_crawl_delay = default_crawl_delay
         self.fast_mode = fast_mode
+        self.allow_private_ips = allow_private_ips
 
         # Timeouts: 5s in fast mode, 60s normally
         self.media_timeout = 5 if fast_mode else 60
@@ -1711,10 +2316,13 @@ class AsyncWebFetcher:
 
         # Caches for robots.txt and crawl delays per domain
         self.robot_parsers: Dict[str, Optional[RobotFileParser]] = {}
-        # domain -> why its robots.txt couldn't be read (a full disallow)
+        # origin -> why its robots.txt couldn't be read (a full disallow)
         self.robots_unreachable: Dict[str, str] = {}
+        self._robots_expires_at: Dict[str, float] = {}
+        self._robots_inflight: Dict[Tuple[int, str], asyncio.Future] = {}
         self.domain_crawl_delays: Dict[str, float] = {}
         self.domain_last_fetched: Dict[str, float] = {}
+        self._domain_next_allowed: Dict[str, float] = {}
 
         # One shared ClientSession for the fetcher's lifetime, built
         # lazily inside the event loop on first fetch (see _get_session).
@@ -1722,9 +2330,18 @@ class AsyncWebFetcher:
         # alive instead of paying TCP+TLS per request — the dominant cost
         # once crawl-delay is 0. Released by aclose().
         self._session: Optional["aiohttp.ClientSession"] = None
+        self._session_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._resolver: Optional[aiohttp.abc.AbstractResolver] = None
 
         # Page cache: {uri: (html, links, timestamp)}
+        self.cache_ttl: float = PAGE_CACHE_TTL_S
+        self.page_cache_max_size: int = PAGE_CACHE_MAX_ENTRIES
         self.page_cache: Dict[str, Tuple[str, List, float]] = {}
+        self._page_cache_meta: Dict[str, Tuple[bool, bool, bool]] = {}
+        self._redirect_targets: Dict[str, str] = {}
+
+        # Last discovered feeds (populated by fetch_feeds)
+        self._last_discovered_feeds: List[str] = []
 
         # Domain skip list: domains with too many consecutive timeouts
         self.skip_domains: Set[str] = set()
@@ -1732,6 +2349,12 @@ class AsyncWebFetcher:
         self.MAX_CONSECUTIVE_TIMEOUTS = 5
 
         logger.info(f"AsyncWebFetcher initialized with user-agent: {self.user_agent}")
+
+    async def __aenter__(self) -> "AsyncWebFetcher":
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self.aclose()
 
     async def _get_session(self) -> "aiohttp.ClientSession":
         """Lazily build one shared ClientSession for the fetcher's life.
@@ -1741,16 +2364,41 @@ class AsyncWebFetcher:
         across pages instead of opening TCP+TLS per request — measured
         ~3x on a wide wave. Must be built inside a running event loop;
         release it with :meth:`aclose` when the crawl finishes.
+
+        If the session was built on an earlier (now closed or different)
+        event loop, drop and rebuild it on the current loop. Sessions
+        injected directly onto ``self._session`` (``_session_loop is None``)
+        are preserved as-is.
         """
+        running_loop = asyncio.get_running_loop()
+        if (
+            self._session is not None
+            and self._session_loop is not None
+            and (self._session_loop is not running_loop or self._session_loop.is_closed())
+        ):
+            self._session = None
+            self._resolver = None
+            self._session_loop = None
+
         if self._session is None or self._session.closed:
+            resolver = None if self.allow_private_ips else _PublicOnlyResolver()
             connector = aiohttp.TCPConnector(
                 limit=max(self.max_page_workers * 2, 10),
                 limit_per_host=max(self.max_page_workers, 1),
                 ttl_dns_cache=300,
                 keepalive_timeout=30,
                 enable_cleanup_closed=True,
+                resolver=resolver,
             )
-            self._session = aiohttp.ClientSession(connector=connector)
+            session = aiohttp.ClientSession(connector=connector)
+            if getattr(session, "connector", None) is not connector:
+                await connector.close()
+                if resolver is not None:
+                    await resolver.close()
+                resolver = None
+            self._session = session
+            self._resolver = resolver
+            self._session_loop = running_loop
         return self._session
 
     async def aclose(self) -> None:
@@ -1761,14 +2409,58 @@ class AsyncWebFetcher:
         leak sockets (or emit aiohttp's "Unclosed client session"
         warning) on the way out.
         """
-        if self._session is not None and not self._session.closed:
-            await self._session.close()
+        session = self._session
+        resolver = self._resolver
+        session_loop = self._session_loop
         self._session = None
+        self._resolver = None
+        self._session_loop = None
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        same_loop = session_loop is None or session_loop is running_loop
+        if session is not None and not getattr(session, "closed", False) and same_loop:
+            await session.close()
+        if resolver is not None and same_loop:
+            await resolver.close()
 
     def _get_domain(self, uri: str) -> str:
-        """Extract domain from URI"""
-        parsed = Uri(uri)
-        return parsed.hostname
+        """Extract lowercased hostname from URI, or empty string if absent/invalid."""
+        if not uri:
+            return ""
+        try:
+            return (urlsplit(uri).hostname or "").lower()
+        except ValueError:
+            return ""
+
+    def _store_robots_cache(
+        self,
+        origin: str,
+        parser: Optional[RobotFileParser],
+        ttl: float,
+        unreachable_why: Optional[str] = None,
+    ) -> None:
+        """Store a robots.txt decision with TTL and bounded origin count."""
+        now_mono = time.monotonic()
+        if len(self.robot_parsers) >= ROBOTS_MAX_ORIGINS and origin not in self.robot_parsers:
+            expired = [k for k, exp in self._robots_expires_at.items() if now_mono >= exp]
+            for k in expired:
+                self.robot_parsers.pop(k, None)
+                self.robots_unreachable.pop(k, None)
+                self._robots_expires_at.pop(k, None)
+            while len(self.robot_parsers) >= ROBOTS_MAX_ORIGINS:
+                oldest = next(iter(self.robot_parsers))
+                self.robot_parsers.pop(oldest, None)
+                self.robots_unreachable.pop(oldest, None)
+                self._robots_expires_at.pop(oldest, None)
+
+        self.robot_parsers[origin] = parser
+        self._robots_expires_at[origin] = now_mono + ttl
+        if unreachable_why is not None:
+            self.robots_unreachable[origin] = unreachable_why
+        else:
+            self.robots_unreachable.pop(origin, None)
 
     async def _fetch_robots_txt(self, domain: str, scheme: str = "https",
                                 authority: Optional[str] = None) -> Optional[RobotFileParser]:
@@ -1776,55 +2468,147 @@ class AsyncWebFetcher:
         Fetch and parse robots.txt for a domain, at the page's own scheme,
         host & port (authority) as RFC 9309 scopes it.
         Returns RobotFileParser or None if not available (4xx: crawl
-        freely). Unreachable (5xx or no answer) is a full disallow, as RFC
+        freely). Unreachable (429/5xx or no answer) is a full disallow, as RFC
         9309 says: a site we can't ask is not crawled.
         """
         # One answer per origin (scheme://host:port), as RFC 9309 scopes
         # robots.txt; crawl delays stay per host (politeness, not scope).
-        origin = f"{scheme}://{authority or domain}"
-        if origin in self.robot_parsers:
-            logger.debug(f"Using cached robots.txt for {origin}")
-            return self.robot_parsers[origin]
+        scheme_lower = (scheme or "https").lower()
+        auth = authority or (_format_host(domain) if domain else "")
+        origin = f"{scheme_lower}://{auth}"
 
+        if origin in self.robot_parsers:
+            expires = self._robots_expires_at.get(origin)
+            if expires is None or time.monotonic() < expires:
+                logger.debug(f"Using cached robots.txt for {origin}")
+                return self.robot_parsers[origin]
+            self.robot_parsers.pop(origin, None)
+            self.robots_unreachable.pop(origin, None)
+            self._robots_expires_at.pop(origin, None)
+
+        loop = asyncio.get_running_loop()
+        inflight_key = (id(loop), origin)
+        existing = self._robots_inflight.get(inflight_key)
+        if existing is not None and not existing.done():
+            return await asyncio.shield(existing)
+
+        fut = loop.create_future()
+        self._robots_inflight[inflight_key] = fut
+        try:
+            result = await self._fetch_robots_txt_uncached(domain, origin)
+            if not fut.done():
+                fut.set_result(result)
+            return result
+        except BaseException as exc:
+            if not fut.done():
+                fut.set_exception(exc)
+                fut.exception()
+            raise
+        finally:
+            if self._robots_inflight.get(inflight_key) is fut:
+                self._robots_inflight.pop(inflight_key, None)
+
+    async def _fetch_robots_txt_uncached(
+        self, domain: str, origin: str
+    ) -> Optional[RobotFileParser]:
+        """Perform the actual HTTP fetch (with bounded redirects) for robots.txt."""
         logger.info(f"Fetching robots.txt for {origin}")
         robots_uri = f"{origin}/robots.txt"
+        if not _is_public_uri(robots_uri, self.allow_private_ips):
+            return self._robots_unreachable(domain, origin, "invalid or non-public URI")
+
         parser = RobotFileParser()
         # ``set_url`` is a stdlib RobotFileParser method — the url→uri
         # rename mistakenly touched it. The instance method name comes
         # from Python's urllib.robotparser and can't be renamed.
         parser.set_url(robots_uri)
 
+        current_uri = robots_uri
         try:
             session = await self._get_session()
-            async with session.get(
-                robots_uri,
-                headers={"User-Agent": self.user_agent},
-                timeout=aiohttp.ClientTimeout(total=5)
-            ) as response:
-                if response.status == 200:
-                    text = await response.text()
-                    parser.parse(text.splitlines())
-                    self.robot_parsers[origin] = parser
+            for hop in range(MAX_REDIRECTS + 1):
+                if not _is_public_uri(current_uri, self.allow_private_ips):
+                    return self._robots_unreachable(domain, origin, "redirect to invalid or non-public URI")
+                hop_domain = self._get_domain(current_uri)
+                if hop > 0 and hop_domain in self.skip_domains:
+                    return self._robots_unreachable(domain, origin, f"redirect to skipped domain {hop_domain}")
+                if hop > 0 and active_refusal(current_uri):
+                    return self._robots_unreachable(domain, origin, "redirect target refused")
 
-                    # Extract crawl delay (ignored in fast mode)
-                    if self.fast_mode:
-                        self.domain_crawl_delays[domain] = 0.0
+                async with session.get(
+                    current_uri,
+                    headers={"User-Agent": self.user_agent},
+                    timeout=aiohttp.ClientTimeout(total=5),
+                    allow_redirects=False,
+                ) as response:
+                    if response.status in _REDIRECT_STATUSES:
+                        location = _get_header(response.headers, "Location")
+                        if not location:
+                            return self._robots_unreachable(domain, origin, f"HTTP {response.status} without Location")
+                        if hop >= MAX_REDIRECTS:
+                            return self._robots_unreachable(domain, origin, "too many redirects")
+                        next_uri = _safe_urljoin(current_uri, location)
+                        if not next_uri:
+                            return self._robots_unreachable(domain, origin, "malformed redirect Location")
+                        current_uri = next_uri
+                        continue
+
+                    final_uri = str(response.url) if getattr(response, "url", None) else current_uri
+
+                    if response.status == 200:
+                        raw = await _read_bounded(response, MAX_ROBOTS_BYTES)
+                        if raw is None:
+                            logger.warning(f"robots.txt for {origin} exceeds {MAX_ROBOTS_BYTES} bytes: not crawling it")
+                            return self._robots_unreachable(domain, origin, "robots.txt exceeds 500 KiB limit")
+                        text = _decode_bytes(raw, response)
+                        challenge = bot_challenge(text)
+                        if challenge:
+                            logger.warning(f"{challenge} bot challenge on robots.txt for {origin}: not crawling it")
+                            remember_refusal(final_uri, 200, challenge=challenge)
+                            return self._robots_unreachable(domain, origin, f"{challenge} bot challenge")
+
+                        parser.parse(text.splitlines())
+                        self._store_robots_cache(origin, parser, ROBOTS_TTL_S)
+
+                        # Extract crawl delay (ignored in fast mode, capped at MAX_CRAWL_DELAY)
+                        if self.fast_mode:
+                            self.domain_crawl_delays[domain] = 0.0
+                        else:
+                            delay = parser.crawl_delay(self.user_agent)
+                            if delay is not None:
+                                self.domain_crawl_delays[domain] = min(max(float(delay), 0.0), MAX_CRAWL_DELAY)
+                            else:
+                                self.domain_crawl_delays[domain] = self.default_crawl_delay
+
+                        logger.info(f"Parsed robots.txt for {domain}, crawl delay: {self.domain_crawl_delays[domain]}s")
+                        return parser
+
+                    elif response.status == 429 or response.status >= 500:
+                        if response.status in (429, 503):
+                            remember_refusal(
+                                final_uri,
+                                response.status,
+                                _get_header(response.headers, "Retry-After"),
+                            )
+                        logger.warning(f"robots.txt unreachable for {domain} (status {response.status}): not crawling it")
+                        return self._robots_unreachable(domain, origin, f"HTTP {response.status}")
+
                     else:
-                        delay = parser.crawl_delay(self.user_agent)
-                        self.domain_crawl_delays[domain] = (
-                            delay if delay is not None else self.default_crawl_delay
-                        )
+                        if response.status == 403:
+                            ct = (_get_header(response.headers, "Content-Type") or "").lower()
+                            if not ct or "html" in ct or "text" in ct:
+                                raw_403 = await _read_bounded(response, BOT_CHALLENGE_MAX_BYTES)
+                                if raw_403:
+                                    challenge = bot_challenge(_decode_bytes(raw_403, response))
+                                    if challenge:
+                                        remember_refusal(final_uri, 403, challenge=challenge)
+                                        return self._robots_unreachable(domain, origin, f"{challenge} bot challenge")
+                        logger.info(f"No robots.txt for {origin} (status {response.status})")
+                        self._store_robots_cache(origin, None, ROBOTS_TTL_S)
+                        self.domain_crawl_delays[domain] = self.default_crawl_delay
+                        return None
 
-                    logger.info(f"Parsed robots.txt for {domain}, crawl delay: {self.domain_crawl_delays[domain]}s")
-                    return parser
-                elif response.status >= 500:
-                    logger.warning(f"robots.txt unreachable for {domain} (status {response.status}): not crawling it")
-                    return self._robots_unreachable(domain, origin, f"HTTP {response.status}")
-                else:
-                    logger.info(f"No robots.txt for {origin} (status {response.status})")
-                    self.robot_parsers[origin] = None
-                    self.domain_crawl_delays[domain] = self.default_crawl_delay
-                    return None
+            return self._robots_unreachable(domain, origin, "too many redirects")
         except Exception as e:
             logger.warning(f"Could not fetch robots.txt for {domain}: {e}: not crawling it")
             return self._robots_unreachable(domain, origin, str(e) or e.__class__.__name__)
@@ -1833,8 +2617,7 @@ class AsyncWebFetcher:
         """A full disallow for an origin whose robots.txt we couldn't read."""
         parser = RobotFileParser()
         parser.disallow_all = True
-        self.robot_parsers[origin] = parser
-        self.robots_unreachable[origin] = why
+        self._store_robots_cache(origin, parser, ROBOTS_UNREACHABLE_TTL_S, unreachable_why=why)
         self.domain_crawl_delays[domain] = self.default_crawl_delay
         return parser
 
@@ -1849,14 +2632,32 @@ class AsyncWebFetcher:
 
     def _robots_origin(self, uri: str) -> str:
         """scheme://host[:port] of a uri: what one robots.txt covers."""
-        parts = urlsplit(uri)
-        authority = (parts.hostname or self._get_domain(uri)) + (f":{parts.port}" if parts.port else "")
-        return f"{parts.scheme or 'https'}://{authority}"
+        origin = _origin_of(uri)
+        if origin:
+            return origin
+        try:
+            parts = urlsplit(uri)
+            host = parts.hostname or self._get_domain(uri)
+            if not host:
+                return ""
+            formatted = _format_host(host)
+            port = _safe_port(parts)
+            scheme = (parts.scheme or "https").lower()
+            if port is not None and not (
+                (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+            ):
+                return f"{scheme}://{formatted}:{port}"
+            return f"{scheme}://{formatted}"
+        except ValueError:
+            return ""
 
     async def _can_fetch(self, uri: str) -> bool:
         """Check if URI can be fetched according to robots.txt"""
+        origin = self._robots_origin(uri)
         domain = self._get_domain(uri)
-        scheme, authority = self._robots_origin(uri).split("://", 1)
+        if not origin or not domain or "://" not in origin:
+            return False
+        scheme, authority = origin.split("://", 1)
         parser = await self._fetch_robots_txt(domain, scheme, authority)
 
         if parser is None:
@@ -1873,24 +2674,50 @@ class AsyncWebFetcher:
         """Enforce crawl delay for a domain.
 
         fast_mode's contract is "ignore crawl-delay" — so short-circuit
-        here, NOT just on the robots-200 path. The per-domain delay is
-        only zeroed in _fetch_robots_txt when robots.txt returns 200;
-        on a 404/error the delay falls back to default_crawl_delay (2s),
-        which would otherwise make every concurrent fetch wave sleep ~2s
-        even under --fast (the dominant cost on a robots-less site).
+        here, NOT just on the robots-200 path. Uses monotonic time and
+        reserves the next slot synchronously before sleeping so concurrent
+        coros targeting the same domain are serialized politely and immune
+        to wall-clock / NTP jumps.
         """
         if self.fast_mode:
             return
-        delay = self.domain_crawl_delays.get(domain, self.default_crawl_delay)
-        last_fetched = self.domain_last_fetched.get(domain, 0)
-        elapsed = time.time() - last_fetched
+        raw_delay = self.domain_crawl_delays.get(domain, self.default_crawl_delay)
+        delay = min(max(float(raw_delay), 0.0), MAX_CRAWL_DELAY)
+        now_mono = time.monotonic()
 
-        if elapsed < delay:
-            sleep_time = delay - elapsed
+        next_allowed = self._domain_next_allowed.get(domain)
+        if next_allowed is None and domain in self.domain_last_fetched:
+            wall_elapsed = time.time() - self.domain_last_fetched[domain]
+            if 0.0 <= wall_elapsed < delay:
+                next_allowed = now_mono + (delay - wall_elapsed)
+
+        if next_allowed is None or next_allowed <= now_mono:
+            sleep_time = 0.0
+            self._domain_next_allowed[domain] = now_mono + delay
+        else:
+            sleep_time = next_allowed - now_mono
+            self._domain_next_allowed[domain] = next_allowed + delay
+
+        if sleep_time > 0:
             logger.info(f"Enforcing crawl delay for {domain}: sleeping {sleep_time:.2f}s")
             await asyncio.sleep(sleep_time)
 
         self.domain_last_fetched[domain] = time.time()
+
+    async def _inspect_error_for_challenge(self, response: Any) -> str:
+        """Inspect bounded 403/503 HTML/text response bodies for a bot challenge."""
+        if response.status not in (403, 503):
+            return ""
+        ct = (_get_header(response.headers, "Content-Type") or "").lower()
+        if ct and "html" not in ct and "text" not in ct:
+            return ""
+        try:
+            raw = await _read_bounded(response, BOT_CHALLENGE_MAX_BYTES)
+        except Exception:
+            return ""
+        if not raw:
+            return ""
+        return bot_challenge(_decode_bytes(raw, response))
 
     async def check_media_uri(
         self,
@@ -1909,38 +2736,69 @@ class AsyncWebFetcher:
         Returns:
             Dict with 'media_type', 'mime_type', 'content_length' if media, None otherwise
         """
-        try:
-            close_session = session is None
-            if session is None:
-                session = aiohttp.ClientSession()
+        if not _is_public_uri(uri, self.allow_private_ips):
+            return None
+        domain = self._get_domain(uri)
+        if domain in self.skip_domains:
+            return None
+        if active_refusal(uri):
+            return None
 
-            try:
+        try:
+            if session is None:
+                session = await self._get_session()
+
+            current_uri = uri
+            for hop in range(MAX_REDIRECTS + 1):
+                if hop > 0:
+                    if not _is_public_uri(current_uri, self.allow_private_ips):
+                        return None
+                    hop_domain = self._get_domain(current_uri)
+                    if hop_domain in self.skip_domains or active_refusal(current_uri):
+                        return None
+                    await self._enforce_crawl_delay(hop_domain)
+
                 async with session.head(
-                    uri,
+                    current_uri,
                     headers={"User-Agent": self.user_agent},
                     timeout=aiohttp.ClientTimeout(total=10),
-                    allow_redirects=True
+                    allow_redirects=False,
                 ) as response:
+                    if response.status in _REDIRECT_STATUSES:
+                        location = _get_header(response.headers, "Location")
+                        if not location or hop >= MAX_REDIRECTS:
+                            return None
+                        next_uri = _safe_urljoin(current_uri, location)
+                        if not next_uri:
+                            return None
+                        current_uri = next_uri
+                        continue
+
+                    final_uri = str(response.url) if getattr(response, "url", None) else current_uri
                     if response.status != 200:
+                        remember_refusal(
+                            final_uri,
+                            response.status,
+                            _get_header(response.headers, "Retry-After"),
+                        )
                         return None
 
-                    content_type = response.headers.get('Content-Type', '').lower()
+                    content_type = (_get_header(response.headers, "Content-Type") or "").lower()
                     mime_type = content_type.split(';')[0].strip()
                     media_type = get_media_type_from_mime(mime_type)
 
                     if media_type:
-                        content_length = response.headers.get('Content-Length')
+                        content_length = _parse_content_length(
+                            _get_header(response.headers, "Content-Length")
+                        )
                         return {
                             'media_type': media_type,
                             'mime_type': mime_type,
-                            'content_length': int(content_length) if content_length else None,
-                            'uri': str(response.url)  # Final URI after redirects
+                            'content_length': content_length,
+                            'uri': final_uri,
                         }
                     return None
-            finally:
-                if close_session:
-                    await session.close()
-
+            return None
         except Exception as e:
             logger.debug(f"HEAD check failed for {uri}: {e}")
             return None
@@ -1975,43 +2833,83 @@ class AsyncWebFetcher:
         Returns:
             Dict with 'canonical_uri', 'title', 'description', 'og_image' or None
         """
+        if not _is_public_uri(detail_page_uri, self.allow_private_ips):
+            return None
+
+        domain = self._get_domain(detail_page_uri)
+        if domain in self.skip_domains:
+            return None
+        if active_refusal(detail_page_uri):
+            return None
+
         try:
-            close_session = session is None
+            # Check robots.txt
+            if not await self._can_fetch(detail_page_uri):
+                return None
+
+            # Enforce crawl delay
+            await self._enforce_crawl_delay(domain)
+
             if session is None:
-                session = aiohttp.ClientSession()
+                session = await self._get_session()
 
-            try:
-                # Check robots.txt
-                if not await self._can_fetch(detail_page_uri):
-                    return None
-
-                # Enforce crawl delay
-                domain = self._get_domain(detail_page_uri)
-                await self._enforce_crawl_delay(domain)
+            current_uri = detail_page_uri
+            for hop in range(MAX_REDIRECTS + 1):
+                if hop > 0:
+                    if not _is_public_uri(current_uri, self.allow_private_ips):
+                        return None
+                    hop_domain = self._get_domain(current_uri)
+                    if hop_domain in self.skip_domains or active_refusal(current_uri):
+                        return None
+                    if not await self._can_fetch(current_uri):
+                        return None
+                    await self._enforce_crawl_delay(hop_domain)
 
                 async with session.get(
-                    detail_page_uri,
+                    current_uri,
                     headers={"User-Agent": self.user_agent},
-                    timeout=aiohttp.ClientTimeout(total=15),
-                    allow_redirects=True
+                    timeout=aiohttp.ClientTimeout(total=self.page_timeout),
+                    allow_redirects=False,
                 ) as response:
+                    if response.status in _REDIRECT_STATUSES:
+                        location = _get_header(response.headers, "Location")
+                        if not location or hop >= MAX_REDIRECTS:
+                            return None
+                        next_uri = _safe_urljoin(current_uri, location)
+                        if not next_uri:
+                            return None
+                        current_uri = next_uri
+                        continue
+
+                    final_uri = str(response.url) if getattr(response, "url", None) else current_uri
                     if response.status != 200:
+                        challenge = await self._inspect_error_for_challenge(response)
+                        remember_refusal(
+                            final_uri,
+                            response.status,
+                            _get_header(response.headers, "Retry-After"),
+                            challenge=challenge,
+                        )
                         return None
 
-                    html = await response.text()
+                    raw = await _read_bounded(response, MAX_HTML_BYTES)
+                    if raw is None:
+                        return None
+                    html = _decode_bytes(raw, response)
+                    challenge = bot_challenge(html)
+                    if challenge:
+                        remember_refusal(final_uri, response.status, challenge=challenge)
+                        return None
 
                     # Parse detail page in thread to not block event loop
                     result = await asyncio.to_thread(
-                        parse_detail_page, html, detail_page_uri,
+                        parse_detail_page, html, final_uri,
                         thumbnail_uri, embedding_title,
                     )
-                    logger.info(f"Resolved canonical image from {detail_page_uri}: {result['canonical_uri']}, title: {result['title'][:50] if result['title'] else 'None'}")
+                    logger.info(f"Resolved canonical image from {final_uri}: {result['canonical_uri']}, title: {result['title'][:50] if result['title'] else 'None'}")
                     return result
 
-            finally:
-                if close_session:
-                    await session.close()
-
+            return None
         except Exception as e:
             logger.debug(f"Failed to resolve canonical image from {detail_page_uri}: {e}")
             return None
@@ -2045,73 +2943,154 @@ class AsyncWebFetcher:
         Returns:
             Dict with 'data', 'md5_hash', 'mime_type', 'size', 'uri' or None on failure
         """
-        global LAST_FETCH_ERROR
+        _set_last_fetch_error(None)
+
+        if not _is_public_uri(uri, self.allow_private_ips):
+            _set_last_fetch_error({
+                'type': 'invalid_uri',
+                'details': f'Invalid or non-public URI: {uri}',
+                'uri': uri,
+            })
+            return None
 
         # Check if domain is in skip list
         domain = self._get_domain(uri)
         if domain in self.skip_domains:
-            LAST_FETCH_ERROR = {'type': 'skip_domain', 'details': f'Domain {domain} skipped (too many timeouts)', 'uri': uri}
+            _set_last_fetch_error({'type': 'skip_domain', 'details': f'Domain {domain} skipped (too many timeouts)', 'uri': uri})
             logger.debug(f"Skipping {uri}: domain {domain} in skip list")
             return None
 
         # A site that said no is not asked again until it said we could
         refusal = active_refusal(uri)
         if refusal:
-            LAST_FETCH_ERROR = refusal
+            _set_last_fetch_error(refusal)
             return None
 
         # Check robots.txt
         if not await self._can_fetch(uri):
-            LAST_FETCH_ERROR = self._robots_refusal(uri)
+            _set_last_fetch_error(self._robots_refusal(uri))
             return None
 
         # Enforce crawl delay
         await self._enforce_crawl_delay(domain)
 
+        current_uri = uri
+        current_domain = domain
         try:
-            close_session = session is None
             if session is None:
-                session = aiohttp.ClientSession()
+                session = await self._get_session()
 
-            try:
+            for hop in range(MAX_REDIRECTS + 1):
+                if hop > 0:
+                    if not _is_public_uri(current_uri, self.allow_private_ips):
+                        _set_last_fetch_error({
+                            'type': 'invalid_uri',
+                            'details': f'Redirect to invalid or non-public URI: {current_uri}',
+                            'uri': current_uri,
+                        })
+                        return None
+                    current_domain = self._get_domain(current_uri)
+                    if current_domain in self.skip_domains:
+                        _set_last_fetch_error({
+                            'type': 'skip_domain',
+                            'details': f'Domain {current_domain} skipped (too many timeouts)',
+                            'uri': current_uri,
+                        })
+                        return None
+                    hop_refusal = active_refusal(current_uri)
+                    if hop_refusal:
+                        _set_last_fetch_error(hop_refusal)
+                        return None
+                    if not await self._can_fetch(current_uri):
+                        _set_last_fetch_error(self._robots_refusal(current_uri))
+                        return None
+                    await self._enforce_crawl_delay(current_domain)
+
                 async with session.get(
-                    uri,
+                    current_uri,
                     headers={"User-Agent": self.user_agent},
                     timeout=aiohttp.ClientTimeout(total=self.media_timeout),
-                    allow_redirects=True
+                    allow_redirects=False,
                 ) as response:
+                    if response.status in _REDIRECT_STATUSES:
+                        location = _get_header(response.headers, "Location")
+                        if not location:
+                            _set_last_fetch_error({
+                                'type': 'http_error',
+                                'details': f'HTTP {response.status} without Location',
+                                'uri': current_uri,
+                                'status_code': response.status,
+                            })
+                            return None
+                        if hop >= MAX_REDIRECTS:
+                            _set_last_fetch_error({
+                                'type': 'too_many_redirects',
+                                'details': f'Exceeded {MAX_REDIRECTS} redirects',
+                                'uri': current_uri,
+                            })
+                            return None
+                        next_uri = _safe_urljoin(current_uri, location)
+                        if not next_uri:
+                            _set_last_fetch_error({
+                                'type': 'invalid_uri',
+                                'details': f'Malformed redirect Location: {location}',
+                                'uri': current_uri,
+                            })
+                            return None
+                        current_uri = next_uri
+                        continue
+
+                    final_uri = str(response.url) if getattr(response, "url", None) else current_uri
                     if response.status != 200:
-                        LAST_FETCH_ERROR = {'type': 'http_error', 'details': f'HTTP {response.status}', 'uri': uri, 'status_code': response.status}
-                        remember_refusal(uri, response.status, response.headers.get('Retry-After'))
+                        _set_last_fetch_error({
+                            'type': 'http_error',
+                            'details': f'HTTP {response.status}',
+                            'uri': final_uri,
+                            'status_code': response.status,
+                        })
+                        remember_refusal(
+                            final_uri,
+                            response.status,
+                            _get_header(response.headers, "Retry-After"),
+                        )
                         return None
 
                     # Check content length before downloading
-                    content_length = response.headers.get('Content-Length')
-                    if content_length and int(content_length) > max_size:
-                        LAST_FETCH_ERROR = {'type': 'too_large', 'details': f'File too large: {int(content_length)} bytes', 'uri': uri}
-                        logger.warning(f"Skipping {uri}: file too large ({int(content_length)} bytes)")
+                    declared_len = _parse_content_length(
+                        _get_header(response.headers, "Content-Length")
+                    )
+                    if declared_len is not None and declared_len > max_size:
+                        _set_last_fetch_error({
+                            'type': 'too_large',
+                            'details': f'File too large: {declared_len} bytes',
+                            'uri': final_uri,
+                        })
+                        logger.warning(f"Skipping {final_uri}: file too large ({declared_len} bytes)")
                         return None
 
-                    content_type = response.headers.get('Content-Type', '').lower()
+                    content_type = (_get_header(response.headers, "Content-Type") or "").lower()
                     mime_type = content_type.split(';')[0].strip()
 
-                    # Download content
-                    data = await response.read()
-
-                    if len(data) > max_size:
-                        LAST_FETCH_ERROR = {'type': 'too_large', 'details': f'File too large: {len(data)} bytes', 'uri': uri}
+                    # Stream content with hard byte cap
+                    data = await _read_bounded(response, max_size)
+                    if data is None:
+                        _set_last_fetch_error({
+                            'type': 'too_large',
+                            'details': f'File too large: exceeds {max_size} bytes',
+                            'uri': final_uri,
+                        })
                         return None
 
                     # Compute MD5 hash
                     md5_hash = hashlib.md5(data).hexdigest()
 
                     # Determine media type
-                    media_type = get_media_type_from_mime(mime_type) or get_media_type_from_extension(uri)
+                    media_type = get_media_type_from_mime(mime_type) or get_media_type_from_extension(final_uri)
 
                     # Success - reset timeout count
-                    self._record_success(domain)
+                    self._record_success(current_domain)
 
-                    logger.info(f"Fetched media {uri}: {len(data)} bytes, MD5: {md5_hash}, type: {media_type}")
+                    logger.info(f"Fetched media {final_uri}: {len(data)} bytes, MD5: {md5_hash}, type: {media_type}")
 
                     return {
                         'data': data,
@@ -2119,22 +3098,87 @@ class AsyncWebFetcher:
                         'mime_type': mime_type,
                         'media_type': media_type,
                         'size': len(data),
-                        'uri': str(response.url)  # Final URI after redirects
+                        'uri': final_uri,
                     }
 
-            finally:
-                if close_session:
-                    await session.close()
+            _set_last_fetch_error({
+                'type': 'too_many_redirects',
+                'details': f'Exceeded {MAX_REDIRECTS} redirects',
+                'uri': current_uri,
+            })
+            return None
 
         except asyncio.TimeoutError:
-            self._record_timeout(domain)
-            LAST_FETCH_ERROR = {'type': 'timeout', 'details': f'Download timeout ({self.media_timeout}s)', 'uri': uri}
-            logger.error(f"Timeout fetching media {uri} ({self.media_timeout}s)")
+            self._record_timeout(current_domain)
+            _set_last_fetch_error({'type': 'timeout', 'details': f'Download timeout ({self.media_timeout}s)', 'uri': current_uri})
+            logger.error(f"Timeout fetching media {current_uri} ({self.media_timeout}s)")
             return None
         except Exception as e:
-            LAST_FETCH_ERROR = {'type': 'unknown', 'details': str(e), 'uri': uri}
-            logger.error(f"Error fetching media {uri}: {e}")
+            _set_last_fetch_error({'type': 'unknown', 'details': str(e), 'uri': current_uri})
+            logger.error(f"Error fetching media {current_uri}: {e}")
             return None
+
+    async def _adapt_cached_links(
+        self,
+        html: Optional[str],
+        links: List,
+        base_uri: str,
+        extract_links: bool,
+        extract_anchor_text: bool,
+        is_pdf: bool = False,
+    ) -> List:
+        """Ensure cached links match the requested (extract_links, extract_anchor_text) shape."""
+        if not extract_links:
+            return links
+        if is_pdf:
+            return []
+        if not links:
+            if html:
+                return await asyncio.to_thread(
+                    extract_page_links, html, base_uri, extract_anchor_text
+                )
+            return []
+        has_dicts = isinstance(links[0], dict)
+        if extract_anchor_text and not has_dicts:
+            if html:
+                return await asyncio.to_thread(
+                    extract_page_links, html, base_uri, True
+                )
+            return [{"uri": u, "anchor_text": ""} for u in links]
+        if not extract_anchor_text and has_dicts:
+            return [l["uri"] if isinstance(l, dict) else l for l in links]
+        return links
+
+    def _store_page_cache(
+        self,
+        uri: str,
+        html: str,
+        links: List,
+        has_links: bool,
+        has_anchor_text: bool,
+        is_pdf: bool,
+    ) -> None:
+        """Store page in bounded TTL-enforced in-memory cache."""
+        now = time.time()
+        if len(self.page_cache) >= self.page_cache_max_size and uri not in self.page_cache:
+            expired = [k for k, (_, _, ts) in self.page_cache.items() if now - ts > self.cache_ttl]
+            for k in expired:
+                self.page_cache.pop(k, None)
+                self._page_cache_meta.pop(k, None)
+            while len(self.page_cache) >= self.page_cache_max_size:
+                oldest = next(iter(self.page_cache))
+                self.page_cache.pop(oldest, None)
+                self._page_cache_meta.pop(oldest, None)
+        self.page_cache[uri] = (html, links, now)
+        self._page_cache_meta[uri] = (has_links, has_anchor_text, is_pdf)
+
+    def _record_redirect_target(self, requested_uri: str, final_uri: str) -> None:
+        """Remember final_uri after redirects so fetch_with_depth can mark it visited."""
+        if requested_uri == final_uri:
+            return
+        if len(self._redirect_targets) >= self.page_cache_max_size:
+            self._redirect_targets.pop(next(iter(self._redirect_targets)), None)
+        self._redirect_targets[requested_uri] = final_uri
 
     async def fetch_webpage(
         self,
@@ -2159,11 +3203,16 @@ class AsyncWebFetcher:
             If extract_anchor_text=False: Tuple of (html_content, list of URIs)
             Returns (None, []) if fetch fails
         """
-        global LAST_FETCH_ERROR
+        _set_last_fetch_error(None)
 
-        # Validate URI
-        if not uri.startswith(("http://", "https://")):
-            logger.error(f"Invalid URI scheme: {uri}")
+        # Validate URI scheme, host, port, and public-IP policy
+        if not _is_public_uri(uri, self.allow_private_ips):
+            logger.error(f"Invalid or non-public URI: {uri}")
+            _set_last_fetch_error({
+                'type': 'invalid_uri',
+                'details': f'Invalid or non-public URI: {uri}',
+                'uri': uri,
+            })
             return None, []
 
         # Check external cache first (e.g., SQLite3 via WebCacheManager)
@@ -2172,15 +3221,10 @@ class AsyncWebFetcher:
                 cached_result = await cache_check_callback(uri)
                 if cached_result:
                     html, links = cached_result
-                    # If we need links but cache has none, re-extract from HTML (in thread to not block)
-                    if extract_links and not links and html:
-                        logger.info(f"💾 Cache hit but no links cached, re-extracting from HTML: {uri}")
-                        links = await asyncio.to_thread(
-                            extract_page_links, html, uri, extract_anchor_text
-                        )
-                        logger.info(f"Re-extracted {len(links)} links from cached HTML")
-                    else:
-                        logger.info(f"💾 Using SQLite3 cached page: {uri} (skipping robots.txt + crawl delay)")
+                    links = await self._adapt_cached_links(
+                        html, links, uri, extract_links, extract_anchor_text
+                    )
+                    logger.info(f"💾 Using SQLite3 cached page: {uri} (skipping robots.txt + crawl delay)")
                     return html, links
             except Exception as e:
                 logger.warning(f"Cache check callback failed for {uri}: {e}")
@@ -2188,132 +3232,269 @@ class AsyncWebFetcher:
         # Check in-memory cache (fallback for when no external cache available)
         if uri in self.page_cache:
             html, cached_links, cached_time = self.page_cache[uri]
-            # If we need links but cache has none, re-extract from HTML (in thread to not block)
-            if extract_links and not cached_links and html:
-                logger.info(f"💾 In-memory cache hit but no links, re-extracting from HTML: {uri}")
-                cached_links = await asyncio.to_thread(
-                    extract_page_links, html, uri, extract_anchor_text
+            if time.time() - cached_time <= self.cache_ttl:
+                meta = self._page_cache_meta.get(uri, (bool(cached_links), False, False))
+                is_pdf_cached = meta[2]
+                adapted = await self._adapt_cached_links(
+                    html, cached_links, uri, extract_links, extract_anchor_text,
+                    is_pdf=is_pdf_cached,
                 )
-                logger.info(f"Re-extracted {len(cached_links)} links from in-memory cached HTML")
-            else:
                 logger.info(f"💾 Using in-memory cached page: {uri} (cached {time.time() - cached_time:.0f}s ago, skipping crawl delay)")
-            return html, cached_links
+                return html, adapted
+            self.page_cache.pop(uri, None)
+            self._page_cache_meta.pop(uri, None)
+
+        domain = self._get_domain(uri)
+        if domain in self.skip_domains:
+            _set_last_fetch_error({
+                'type': 'skip_domain',
+                'details': f'Domain {domain} skipped (too many timeouts)',
+                'uri': uri,
+            })
+            return None, []
 
         # A site that said no is not asked again until it said we could
         refusal = active_refusal(uri)
         if refusal:
-            LAST_FETCH_ERROR = refusal
+            _set_last_fetch_error(refusal)
             return None, []
 
         # Check robots.txt
         if not await self._can_fetch(uri):
-            LAST_FETCH_ERROR = self._robots_refusal(uri)
+            _set_last_fetch_error(self._robots_refusal(uri))
             return None, []
 
         # Enforce crawl delay (only for fresh fetches)
-        domain = self._get_domain(uri)
         await self._enforce_crawl_delay(domain)
 
-        # Fetch the page. One GET, no preflight HEAD: aiohttp delivers
-        # the response headers before the body is read, so the
-        # content-type binary guard below skips images/video/audio
-        # without downloading them — the HEAD was a redundant round trip
-        # (it doubled per-page latency, the dominant cost of a wide fast
-        # crawl). The session is shared (see _get_session) so connections
-        # are kept alive and reused across the whole crawl.
+        # Fetch the page with explicit redirect handling (allow_redirects=False)
+        # so every redirect hop re-checks scheme, SSRF/public-IP, skip_domains,
+        # active refusals, robots.txt, and crawl delay.
+        current_uri = uri
         try:
             session = await self._get_session()
-            async with session.get(
-                uri,
-                headers={"User-Agent": self.user_agent},
-                timeout=aiohttp.ClientTimeout(total=15),
-                allow_redirects=True,
-                max_redirects=3
-            ) as response:
-                if response.status != 200:
-                    LAST_FETCH_ERROR = {'type': 'http_error', 'details': f'HTTP {response.status}', 'uri': uri, 'status_code': response.status}
-                    logger.warning(f"Failed to fetch {uri}: HTTP {response.status}")
-                    remember_refusal(uri, response.status, response.headers.get('Retry-After'))
-                    return None, []
-
-                # Check content type for binary files (PDF, etc.)
-                content_type = response.headers.get('Content-Type', '').lower()
-                mime_type = content_type.split(';')[0].strip()
-
-                # Skip images/video/audio before reading the body — these
-                # need vision mode, not text fetch.
-                if mime_type.startswith(('image/', 'video/', 'audio/')):
-                    LAST_FETCH_ERROR = {
-                        'type': 'binary_content',
-                        'details': f'Content is {mime_type} - requires vision mode for images',
-                        'uri': uri,
-                        'content_type': mime_type
-                    }
-                    logger.info(f"Skipping {mime_type} content (not text-extractable): {uri}")
-                    return None, []
-
-                is_pdf = 'application/pdf' in content_type or uri.lower().endswith('.pdf')
-
-                if is_pdf:
-                    # Handle PDF: read as binary and extract text
-                    pdf_bytes = await response.read()
-                    logger.info(f"Fetched PDF {uri} ({len(pdf_bytes)} bytes)")
-                    pdf_text = extract_text_from_pdf(pdf_bytes)
-                    if pdf_text:
-                        # Wrap extracted text in minimal HTML for consistent processing
-                        # Extract filename from URI for title
-                        pdf_filename = uri.split('/')[-1].split('?')[0] or "PDF Document"
-                        html = f"<html><head><title>{pdf_filename}</title></head><body><pre>{pdf_text}</pre></body></html>"
-                        logger.info(f"Extracted {len(pdf_text)} chars of text from PDF")
-                    else:
-                        LAST_FETCH_ERROR = {'type': 'pdf_extraction_failed', 'details': 'Could not extract text from PDF', 'uri': uri}
-                        logger.warning(f"Failed to extract text from PDF: {uri}")
+            for hop in range(MAX_REDIRECTS + 1):
+                if hop > 0:
+                    if not _is_public_uri(current_uri, self.allow_private_ips):
+                        _set_last_fetch_error({
+                            'type': 'invalid_uri',
+                            'details': f'Redirect to invalid or non-public URI: {current_uri}',
+                            'uri': current_uri,
+                        })
                         return None, []
-                else:
-                    html = await response.text()
-                    challenge = bot_challenge(html)
-                    if challenge:
-                        LAST_FETCH_ERROR = {
-                            'type': 'bot_challenge',
-                            'details': (f'{challenge} bot challenge instead of the page: '
-                                        'the site serves it only to a browser that runs '
-                                        'its JavaScript'),
-                            'uri': uri,
-                            'challenge': challenge,
-                        }
-                        logger.warning(f"{challenge} bot challenge at {uri}")
-                        remember_refusal(uri, response.status, challenge=challenge)
+                    hop_domain = self._get_domain(current_uri)
+                    if hop_domain in self.skip_domains:
+                        _set_last_fetch_error({
+                            'type': 'skip_domain',
+                            'details': f'Domain {hop_domain} skipped (too many timeouts)',
+                            'uri': current_uri,
+                        })
                         return None, []
-                logger.info(f"Successfully fetched {uri} ({len(html)} bytes)")
+                    hop_refusal = active_refusal(current_uri)
+                    if hop_refusal:
+                        _set_last_fetch_error(hop_refusal)
+                        return None, []
+                    if not await self._can_fetch(current_uri):
+                        _set_last_fetch_error(self._robots_refusal(current_uri))
+                        return None, []
+                    await self._enforce_crawl_delay(hop_domain)
 
-                # Extract links if requested. lxml parsing releases the
-                # GIL, so running it in a thread genuinely parallelises
-                # across a wide fetch wave (html.parser would not).
-                links = []
-                if extract_links:
-                    links = await asyncio.to_thread(
-                        extract_page_links, html, uri, extract_anchor_text
+                async with session.get(
+                    current_uri,
+                    headers={"User-Agent": self.user_agent},
+                    timeout=aiohttp.ClientTimeout(total=self.page_timeout),
+                    allow_redirects=False,
+                ) as response:
+                    if response.status in _REDIRECT_STATUSES:
+                        location = _get_header(response.headers, "Location")
+                        if not location:
+                            _set_last_fetch_error({
+                                'type': 'http_error',
+                                'details': f'HTTP {response.status} without Location',
+                                'uri': current_uri,
+                                'status_code': response.status,
+                            })
+                            return None, []
+                        if hop >= MAX_REDIRECTS:
+                            _set_last_fetch_error({
+                                'type': 'too_many_redirects',
+                                'details': f'Exceeded {MAX_REDIRECTS} redirects',
+                                'uri': current_uri,
+                            })
+                            return None, []
+                        next_uri = _safe_urljoin(current_uri, location)
+                        if not next_uri:
+                            _set_last_fetch_error({
+                                'type': 'invalid_uri',
+                                'details': f'Malformed redirect Location: {location}',
+                                'uri': current_uri,
+                            })
+                            return None, []
+                        current_uri = next_uri
+                        continue
+
+                    final_uri = str(response.url) if getattr(response, "url", None) else current_uri
+
+                    if response.status != 200:
+                        challenge = await self._inspect_error_for_challenge(response)
+                        if challenge:
+                            _set_last_fetch_error({
+                                'type': 'bot_challenge',
+                                'details': (f'{challenge} bot challenge instead of the page: '
+                                            'the site serves it only to a browser that runs '
+                                            'its JavaScript'),
+                                'uri': final_uri,
+                                'status_code': response.status,
+                                'challenge': challenge,
+                            })
+                            logger.warning(f"{challenge} bot challenge (HTTP {response.status}) at {final_uri}")
+                            remember_refusal(
+                                final_uri,
+                                response.status,
+                                _get_header(response.headers, "Retry-After"),
+                                challenge=challenge,
+                            )
+                            return None, []
+
+                        _set_last_fetch_error({
+                            'type': 'http_error',
+                            'details': f'HTTP {response.status}',
+                            'uri': final_uri,
+                            'status_code': response.status,
+                        })
+                        logger.warning(f"Failed to fetch {final_uri}: HTTP {response.status}")
+                        remember_refusal(
+                            final_uri,
+                            response.status,
+                            _get_header(response.headers, "Retry-After"),
+                        )
+                        return None, []
+
+                    # Check content type for binary files (PDF, media, archives, executables)
+                    content_type = (_get_header(response.headers, "Content-Type") or "").lower()
+                    mime_type = content_type.split(';')[0].strip()
+
+                    try:
+                        final_path = urlsplit(final_uri).path or ""
+                    except ValueError:
+                        final_path = ""
+                    is_pdf = (
+                        mime_type == "application/pdf"
+                        or "application/pdf" in content_type
+                        or final_path.lower().endswith(".pdf")
                     )
-                    logger.info(f"Extracted {len(links)} links from {uri}")
 
-                # Cache in memory for future fetches in this session
-                self.page_cache[uri] = (html, links, time.time())
+                    # Skip images/video/audio/fonts and obvious binary non-documents
+                    # before downloading the body (unless path ends with .pdf).
+                    if not is_pdf and (
+                        mime_type.startswith(('image/', 'video/', 'audio/', 'font/'))
+                        or mime_type in _BINARY_NON_DOCUMENT_MIMES
+                    ):
+                        _set_last_fetch_error({
+                            'type': 'binary_content',
+                            'details': f'Content is {mime_type} - requires vision mode for images'
+                            if mime_type.startswith(('image/', 'video/', 'audio/'))
+                            else f'Content is {mime_type} - binary non-document',
+                            'uri': final_uri,
+                            'content_type': mime_type,
+                        })
+                        logger.info(f"Skipping {mime_type} content (not text-extractable): {final_uri}")
+                        return None, []
 
-                return html, links
+                    if is_pdf:
+                        # Handle PDF: stream up to MAX_PDF_BYTES and extract in worker thread
+                        pdf_bytes = await _read_bounded(response, MAX_PDF_BYTES)
+                        if pdf_bytes is None:
+                            _set_last_fetch_error({
+                                'type': 'too_large',
+                                'details': f'PDF exceeds {MAX_PDF_BYTES} bytes',
+                                'uri': final_uri,
+                            })
+                            return None, []
+                        logger.info(f"Fetched PDF {final_uri} ({len(pdf_bytes)} bytes)")
+                        pdf_text = await asyncio.wait_for(
+                            asyncio.to_thread(extract_text_from_pdf, pdf_bytes),
+                            timeout=self.page_timeout,
+                        )
+                        if pdf_text:
+                            pdf_filename = final_path.rsplit('/', 1)[-1] or "PDF Document"
+                            safe_title = html_escape(pdf_filename, quote=True)
+                            safe_text = html_escape(pdf_text, quote=True)
+                            html = f"<html><head><title>{safe_title}</title></head><body><pre>{safe_text}</pre></body></html>"
+                            logger.info(f"Extracted {len(pdf_text)} chars of text from PDF")
+                        else:
+                            _set_last_fetch_error({
+                                'type': 'pdf_extraction_failed',
+                                'details': 'Could not extract text from PDF',
+                                'uri': final_uri,
+                            })
+                            logger.warning(f"Failed to extract text from PDF: {final_uri}")
+                            return None, []
+                    else:
+                        raw = await _read_bounded(response, MAX_HTML_BYTES)
+                        if raw is None:
+                            _set_last_fetch_error({
+                                'type': 'too_large',
+                                'details': f'Page exceeds {MAX_HTML_BYTES} bytes',
+                                'uri': final_uri,
+                            })
+                            return None, []
+                        html = _decode_bytes(raw, response)
+                        challenge = bot_challenge(html)
+                        if challenge:
+                            _set_last_fetch_error({
+                                'type': 'bot_challenge',
+                                'details': (f'{challenge} bot challenge instead of the page: '
+                                            'the site serves it only to a browser that runs '
+                                            'its JavaScript'),
+                                'uri': final_uri,
+                                'challenge': challenge,
+                            })
+                            logger.warning(f"{challenge} bot challenge at {final_uri}")
+                            remember_refusal(final_uri, response.status, challenge=challenge)
+                            return None, []
+
+                    logger.info(f"Successfully fetched {final_uri} ({len(html)} bytes)")
+
+                    # Extract links if requested (never on synthetic PDF wrappers).
+                    # Resolve relative links against final_uri (post-redirect).
+                    links: List = []
+                    if extract_links and not is_pdf:
+                        links = await asyncio.to_thread(
+                            extract_page_links, html, final_uri, extract_anchor_text
+                        )
+                        logger.info(f"Extracted {len(links)} links from {final_uri}")
+
+                    self._record_redirect_target(uri, final_uri)
+                    self._store_page_cache(
+                        uri, html, links, extract_links, extract_anchor_text, is_pdf
+                    )
+                    return html, links
+
+            _set_last_fetch_error({
+                'type': 'too_many_redirects',
+                'details': f'Exceeded {MAX_REDIRECTS} redirects',
+                'uri': current_uri,
+            })
+            return None, []
 
         except asyncio.TimeoutError:
-            LAST_FETCH_ERROR = {'type': 'timeout', 'details': 'Connection timeout (>15 seconds)', 'uri': uri}
-            logger.error(f"Timeout fetching {uri}")
+            _set_last_fetch_error({
+                'type': 'timeout',
+                'details': f'Connection timeout (>{self.page_timeout} seconds)',
+                'uri': current_uri,
+            })
+            logger.error(f"Timeout fetching {current_uri}")
             return None, []
         except Exception as e:
             error_str = str(e)
             if 'SSL' in error_str or 'certificate' in error_str.lower():
-                LAST_FETCH_ERROR = {'type': 'ssl', 'details': str(e), 'uri': uri}
+                _set_last_fetch_error({'type': 'ssl', 'details': str(e), 'uri': current_uri})
             elif 'Name or service not known' in error_str or 'DNS' in error_str:
-                LAST_FETCH_ERROR = {'type': 'dns', 'details': 'DNS resolution failed', 'uri': uri}
+                _set_last_fetch_error({'type': 'dns', 'details': 'DNS resolution failed', 'uri': current_uri})
             else:
-                LAST_FETCH_ERROR = {'type': 'unknown', 'details': str(e), 'uri': uri}
-            logger.error(f"Error fetching {uri}: {e}")
+                _set_last_fetch_error({'type': 'unknown', 'details': str(e), 'uri': current_uri})
+            logger.error(f"Error fetching {current_uri}: {e}")
             return None, []
 
     def extract_text_content(self, html: str) -> str:
@@ -2333,7 +3514,6 @@ class AsyncWebFetcher:
             script.extract()
 
         # Block-level elements that should create paragraph breaks
-        import re
         block_tags = {'p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
                       'section', 'article', 'header', 'footer', 'main',
                       'li', 'tr', 'blockquote', 'pre', 'br', 'hr'}
@@ -2378,8 +3558,11 @@ class AsyncWebFetcher:
             Stemmed word
         """
         word = word.lower()
-        # Common suffixes in order of longest first
-        suffixes = ['ings', 'ing', 'ed', 'es', 's', 'ly', 'er', 'est', 'tion', 'sion', 'ness', 'ment', 'able', 'ible']
+        # Common suffixes in order of longest first so e.g. 'ness' precedes 's'
+        suffixes = [
+            'ings', 'tion', 'sion', 'ness', 'ment', 'able', 'ible',
+            'ing', 'est', 'ed', 'es', 'ly', 'er', 's',
+        ]
         for suffix in suffixes:
             if word.endswith(suffix) and len(word) > len(suffix) + 2:  # Keep at least 3 chars in stem
                 return word[:-len(suffix)]
@@ -2409,13 +3592,22 @@ class AsyncWebFetcher:
             return 0.0
 
         score = 0.0
-        uri_lower = link_uri.lower()
-        anchor_lower = anchor_text.lower()
+        # Match against path + query (skipping scheme/host so "http"/"com" don't match every link)
+        try:
+            parts = urlsplit(link_uri or "")
+            uri_lower = (parts.path + (f"?{parts.query}" if parts.query else "")).lower()
+        except ValueError:
+            uri_lower = (link_uri or "").lower()
+        anchor_lower = (anchor_text or "").lower()
 
         # Score primary keywords (exact and stemmed matching)
         if query_keywords:
             for keyword in query_keywords:
-                keyword_lower = keyword.lower()
+                if not keyword:
+                    continue
+                keyword_lower = keyword.strip().lower()
+                if not keyword_lower:
+                    continue
                 keyword_stem = self._simple_stem(keyword_lower)
 
                 # Exact match for keywords in URI path
@@ -2439,7 +3631,11 @@ class AsyncWebFetcher:
         # Score keyword variations (exact and stemmed matching, reduced weight)
         if keyword_variations:
             for variation in keyword_variations:
-                variation_lower = variation.lower()
+                if not variation:
+                    continue
+                variation_lower = variation.strip().lower()
+                if not variation_lower:
+                    continue
                 variation_stem = self._simple_stem(variation_lower)
 
                 # Exact match for variations in URI path (60% of exact primary)
@@ -2485,12 +3681,13 @@ class AsyncWebFetcher:
 
         # Factor 1: Content length (0-30 points - reduced from 40 to make room for relevance)
         # Award points for substantial content, max at 5000 chars
-        text_len = len(page_data.get('text', ''))
+        page_text = page_data.get('text') or ''
+        text_len = len(page_text)
         score += min(30, text_len / 167)  # 5000 chars = 30 points
 
         # Factor 2: Title quality (0-15 points - reduced from 20)
         # Descriptive titles with meaningful length get higher scores
-        title = page_data.get('title', '')
+        title = page_data.get('title') or ''
         if title and title != "Untitled":
             title_len = len(title)
             if 10 <= title_len <= 100:  # Sweet spot for titles
@@ -2502,7 +3699,7 @@ class AsyncWebFetcher:
 
         # Factor 3: URI quality (0-15 points - reduced from 20)
         # Prefer shorter, cleaner URIs over long query-string heavy URIs
-        uri = page_data.get('uri', '')
+        uri = page_data.get('uri') or ''
         if uri:
             # Penalize query strings and fragments
             if '?' in uri:
@@ -2522,7 +3719,7 @@ class AsyncWebFetcher:
         words = []  # Initialize words for use in Factor 5
         if text_len > 0:
             # Check for unique words (simple heuristic for content quality)
-            words = page_data.get('text', '').lower().split()
+            words = page_text.lower().split()
             unique_words = len(set(words))
             if len(words) > 0:
                 uniqueness_ratio = unique_words / len(words)
@@ -2530,17 +3727,22 @@ class AsyncWebFetcher:
 
         # Factor 5: Query relevance (0-40 points - NEW!)
         # If user's query keywords are provided, boost pages that contain them
-        if query_keywords and len(query_keywords) > 0:
-            text_lower = page_data.get('text', '').lower()
+        valid_keywords = [
+            k.strip().lower() for k in (query_keywords or []) if k and k.strip()
+        ]
+        if valid_keywords:
+            text_lower = page_text.lower()
             title_lower = title.lower()
-            uri_lower = uri.lower()
+            try:
+                parts = urlsplit(uri)
+                uri_lower = (parts.path + (f"?{parts.query}" if parts.query else "")).lower()
+            except ValueError:
+                uri_lower = uri.lower()
 
             keyword_matches = 0
             keyword_density = 0.0
 
-            for keyword in query_keywords:
-                keyword_lower = keyword.lower()
-
+            for keyword_lower in valid_keywords:
                 # Count occurrences in different sections with different weights
                 text_count = text_lower.count(keyword_lower)
                 title_count = title_lower.count(keyword_lower)
@@ -2555,15 +3757,13 @@ class AsyncWebFetcher:
                     score += 5 * title_count  # Up to 5 points per title match
 
                 # HIGH BONUS for keywords in URI (strong signal for topic-specific pages)
-                # URIs are hand-crafted structure, keywords there mean this page is ABOUT that topic
                 if uri_count > 0:
-                    score += 15 * uri_count  # Up to 15 points per URI match (5x higher than before!)
+                    score += 15 * uri_count
                     logger.debug(f"URI contains keyword '{keyword_lower}' ({uri_count}x) - boosting score by {15 * uri_count} points")
 
             # Award points based on what percentage of query keywords matched
-            if len(query_keywords) > 0:
-                match_ratio = keyword_matches / len(query_keywords)
-                score += match_ratio * 20  # Up to 20 points for matching all keywords
+            match_ratio = keyword_matches / len(valid_keywords)
+            score += match_ratio * 20  # Up to 20 points for matching all keywords
 
             # Award points for keyword density (how often keywords appear)
             if len(words) > 0 and keyword_density > 0:
@@ -2591,8 +3791,8 @@ class AsyncWebFetcher:
         Returns:
             List of FeedItems with discovered URIs
         """
-        all_items = []
-        processed_feeds = set()
+        all_items: List[FeedItem] = []
+        processed_feeds: Set[str] = set()
 
         # Use provided feed URIs or discover them
         if feed_uris:
@@ -2604,17 +3804,17 @@ class AsyncWebFetcher:
             self._last_discovered_feeds = list(feeds_to_check)  # Track discovered
         else:
             # Try common sitemap locations
-            parsed = Uri(base_uri)
-            base = f"{parsed.scheme}://{parsed.hostname}"
-            if parsed.port and parsed.port not in (80, 443):
-                base += f":{parsed.port}"
-            feeds_to_check = [
-                base + '/sitemap.xml',
-                base + '/sitemap_index.xml',
-                base + '/feed/',
-                base + '/rss/',
-                base + '/atom.xml',
-            ]
+            base = _origin_of(base_uri)
+            if base:
+                feeds_to_check = [
+                    base + '/sitemap.xml',
+                    base + '/sitemap_index.xml',
+                    base + '/feed/',
+                    base + '/rss/',
+                    base + '/atom.xml',
+                ]
+            else:
+                feeds_to_check = []
             self._last_discovered_feeds = []  # Will track which ones actually work
 
         # Queue for processing (includes nested sitemaps)
@@ -2627,42 +3827,83 @@ class AsyncWebFetcher:
                 continue
             processed_feeds.add(feed_uri)
 
+            if not _is_public_uri(feed_uri, self.allow_private_ips):
+                logger.debug(f"Skipping invalid or non-public feed URI: {feed_uri}")
+                continue
+            feed_domain = self._get_domain(feed_uri)
+            if feed_domain in self.skip_domains or active_refusal(feed_uri):
+                logger.debug(f"Skipping refused/skipped feed URI: {feed_uri}")
+                continue
+
+            # Count every attempted feed/sitemap fetch against max_sitemaps
+            sitemap_count += 1
+
             try:
-                # Fetch feed content through the fetcher's OWN shared
-                # session. This read `self.session`, an attribute no
-                # constructor ever set, so every iteration raised
-                # AttributeError straight into the except below, was
-                # logged at debug, and the method returned [] — feed /
-                # sitemap discovery was silently dead for every caller.
                 session = await self._get_session()
-                async with session.get(
-                    feed_uri,
-                    headers={'User-Agent': self.user_agent},
-                    timeout=aiohttp.ClientTimeout(total=30),
-                    allow_redirects=True,
-                ) as response:
-                    if response.status != 200:
-                        logger.debug(f"Feed {feed_uri} returned {response.status}")
-                        continue
+                current_uri = feed_uri
+                for hop in range(MAX_REDIRECTS + 1):
+                    if hop > 0:
+                        if not _is_public_uri(current_uri, self.allow_private_ips):
+                            break
+                        hop_domain = self._get_domain(current_uri)
+                        if hop_domain in self.skip_domains or active_refusal(current_uri):
+                            break
+                        await self._enforce_crawl_delay(hop_domain)
 
-                    content = await response.text()
+                    async with session.get(
+                        current_uri,
+                        headers={'User-Agent': self.user_agent},
+                        timeout=aiohttp.ClientTimeout(total=30),
+                        allow_redirects=False,
+                    ) as response:
+                        if response.status in _REDIRECT_STATUSES:
+                            location = _get_header(response.headers, "Location")
+                            if not location or hop >= MAX_REDIRECTS:
+                                break
+                            next_uri = _safe_urljoin(current_uri, location)
+                            if not next_uri:
+                                break
+                            current_uri = next_uri
+                            continue
 
-                    # Parse feed
-                    items, sub_feeds = parse_feed(content, feed_uri)
-                    all_items.extend(items)
+                        final_uri = str(response.url) if getattr(response, "url", None) else current_uri
+                        if response.status != 200:
+                            challenge = await self._inspect_error_for_challenge(response)
+                            remember_refusal(
+                                final_uri,
+                                response.status,
+                                _get_header(response.headers, "Retry-After"),
+                                challenge=challenge,
+                            )
+                            logger.debug(f"Feed {final_uri} returned {response.status}")
+                            break
 
-                    # Add nested sitemaps to queue
-                    for sub_feed in sub_feeds:
-                        if sub_feed not in processed_feeds:
-                            to_process.append(sub_feed)
+                        raw = await _read_bounded(response, MAX_HTML_BYTES)
+                        if raw is None:
+                            logger.debug(f"Feed {final_uri} exceeds {MAX_HTML_BYTES} bytes")
+                            break
+                        content = _decode_bytes(raw, response)
+                        challenge = bot_challenge(content)
+                        if challenge:
+                            remember_refusal(final_uri, response.status, challenge=challenge)
+                            logger.debug(f"Feed {final_uri} returned {challenge} bot challenge")
+                            break
 
-                    if items:
-                        logger.info(f"Hydra: Found {len(items)} URIs in {feed_uri}")
-                        # Track working feeds for persistence
-                        if not feed_uris and feed_uri not in self._last_discovered_feeds:
-                            self._last_discovered_feeds.append(feed_uri)
+                        # Parse feed
+                        items, sub_feeds = parse_feed(content, final_uri)
+                        all_items.extend(items)
 
-                    sitemap_count += 1
+                        # Add nested sitemaps to queue (validated)
+                        for sub_feed in sub_feeds:
+                            if sub_feed not in processed_feeds and _is_public_uri(sub_feed, self.allow_private_ips):
+                                to_process.append(sub_feed)
+
+                        if items:
+                            logger.info(f"Hydra: Found {len(items)} URIs in {final_uri}")
+                            # Track working feeds for persistence
+                            if not feed_uris and feed_uri not in self._last_discovered_feeds:
+                                self._last_discovered_feeds.append(feed_uri)
+                        break
 
             except asyncio.TimeoutError:
                 logger.debug(f"Timeout fetching feed: {feed_uri}")
@@ -2681,10 +3922,29 @@ class AsyncWebFetcher:
     # they are the same code either way.
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _dedupe_page_links(links: List) -> List[Tuple[str, str]]:
+        """Deduplicate links emitted by a single page by normalized URI so
+        repeated anchors on one page cannot inflate seen_count."""
+        deduped: Dict[str, str] = {}
+        order: List[str] = []
+        for link in links:
+            raw_uri, anchor_text = normalize_link(link)
+            norm_uri = _normalize_crawl_uri(raw_uri)
+            if not norm_uri:
+                continue
+            if norm_uri not in deduped:
+                deduped[norm_uri] = anchor_text
+                order.append(norm_uri)
+            elif not deduped[norm_uri] and anchor_text:
+                deduped[norm_uri] = anchor_text
+        return [(u, deduped[u]) for u in order]
+
     def _register_link(self, link_registry: Dict[str, Dict], link,
                        visited: Set[str], base_domain: str,
                        query_keywords: Optional[List[str]],
-                       keyword_variations: Optional[List[str]]) -> Optional[bool]:
+                       keyword_variations: Optional[List[str]],
+                       discovered_at_depth: int = 0) -> Optional[bool]:
         """Record one discovered link, or reinforce one already held.
 
         A link several pages point at is a stronger signal than one
@@ -2694,8 +3954,9 @@ class AsyncWebFetcher:
         Returns whether the link was same-domain, or None if it was
         already visited and so not registered at all.
         """
-        link_uri, anchor_text = normalize_link(link)
-        if link_uri in visited:
+        raw_uri, anchor_text = normalize_link(link)
+        link_uri = _normalize_crawl_uri(raw_uri)
+        if not link_uri or link_uri in visited:
             return None
 
         link_domain = self._get_domain(link_uri)
@@ -2713,10 +3974,13 @@ class AsyncWebFetcher:
                 'total_link_score': link_score,
                 'domain': link_domain,
                 'is_same_domain': is_same_domain,
+                'discovered_at_depth': discovered_at_depth,
             }
         else:
             entry['anchor_texts'].append(anchor_text)
             entry['seen_count'] += 1
+            if discovered_at_depth < entry.get('discovered_at_depth', discovered_at_depth):
+                entry['discovered_at_depth'] = discovered_at_depth
             if scoring:
                 entry['total_link_score'] += self._score_link(
                     link_uri, anchor_text, query_keywords, keyword_variations)
@@ -2725,7 +3989,8 @@ class AsyncWebFetcher:
 
     @staticmethod
     def _scored_candidates(link_registry: Dict[str, Dict],
-                           visited: Set[str] = frozenset()) -> List[Dict]:
+                           visited: Set[str] = frozenset(),
+                           max_discovered_depth: Optional[int] = None) -> List[Dict]:
         """Registry entries as crawl candidates, best first.
 
         ALL same-domain links sort before ANY cross-domain one: a crawl
@@ -2735,6 +4000,11 @@ class AsyncWebFetcher:
         candidates = []
         for link_uri, meta in link_registry.items():
             if link_uri in visited:
+                continue
+            if (
+                max_discovered_depth is not None
+                and meta.get('discovered_at_depth', 0) > max_discovered_depth
+            ):
                 continue
             seen_count_boost = (meta['seen_count'] - 1) * 2
             candidates.append({
@@ -2754,27 +4024,32 @@ class AsyncWebFetcher:
     @staticmethod
     def _eligible_candidates(candidates: List[Dict], visited: Set[str],
                              pages_so_far: int, max_pages: int,
-                             query_keywords: Optional[List[str]]) -> List[Dict]:
+                             query_keywords: Optional[List[str]],
+                             keyword_variations: Optional[List[str]] = None) -> List[Dict]:
         """The candidates that clear the thresholds, claimed as visited.
 
         A same-domain link needs a positive keyword score once keywords
-        are in play. A cross-domain link needs CROSS_DOMAIN_SCORE_FLOOR
-        on its BOOSTED score — deliberately hard, because following it
-        leaves the domain the crawl was pointed at.
+        are in play. A cross-domain link needs a positive keyword score
+        AND CROSS_DOMAIN_SCORE_FLOOR on its boosted score — so repeated
+        zero-score links cannot escape off-domain via seen_count alone.
 
         Each returned candidate is added to ``visited`` immediately:
         the batch below fetches in parallel, so a link has to be claimed
         when it is chosen rather than when it comes back.
         """
+        has_keywords = bool(query_keywords or keyword_variations)
         eligible: List[Dict] = []
         for link_data in candidates:
             if max_pages > 0 and pages_so_far + len(eligible) >= max_pages:
                 break
 
             if link_data['is_same_domain']:
-                if query_keywords and link_data['link_score'] <= 0:
+                if has_keywords and link_data['link_score'] <= 0:
                     continue
-            elif link_data['combined_score'] < CROSS_DOMAIN_SCORE_FLOOR:
+            elif (
+                link_data['link_score'] <= 0
+                or link_data['combined_score'] < CROSS_DOMAIN_SCORE_FLOOR
+            ):
                 continue
 
             link_uri = link_data['uri']
@@ -2879,12 +4154,6 @@ class AsyncWebFetcher:
         4. Crawl high-scoring links automatically up to max_pages
         5. Cross-domain links only crawled if score >= CROSS_DOMAIN_SCORE_FLOOR
 
-        Example: Searching "dropbox encryption" on https://dropbox.com
-        - Target page fetched → extracts links (same-domain and cross-domain)
-        - Same-domain links with keyword matches crawled first
-        - Cross-domain links only crawled if score is exceptionally high
-        - Continues until max_pages or runs out of high-scoring links
-
         Args:
             start_uri: Starting URI
             depth: How many levels deep to crawl (0 = just this page, 1 = page + links, etc.)
@@ -2893,41 +4162,48 @@ class AsyncWebFetcher:
             query_keywords: Optional list of primary keywords from user's query (full scoring weight)
             keyword_variations: Optional list of keyword variations/synonyms (60% scoring weight)
             progress_callback: Optional callback for progress updates
-            cache_check_callback: Optional callback for cache checking (not currently used)
+            cache_check_callback: Optional callback for cache checking
             should_continue_callback: DEPRECATED - no longer used
             user_query: DEPRECATED - no longer used
             mode: CrawlMode - what type of content to extract (default: TEXT)
             media_callback: Optional async callback for discovered media items.
-                           Called with dict containing 'uri', 'media_type', 'source_page', etc.
-                           Use this to process/store media as it's discovered.
 
         Returns:
             List of dicts with keys: uri, title, text, fetched_at, score, depth, links_from_page
             If mode includes media, each page dict also contains 'media' list
         """
-        # -1 means unlimited; a literal -1 would stop before the first link.
+        # Clamp invalid negatives; -1 means unlimited; 0 means fetch nothing.
+        if max_pages < -1:
+            max_pages = 0
+        if max_pages == 0:
+            return []
+        if depth < -1:
+            depth = 0
         if depth == -1:
             depth = UNLIMITED
         if max_pages == -1:
             max_pages = UNLIMITED
 
+        norm_start_uri = _normalize_crawl_uri(start_uri)
         all_pages: List[Dict[str, Any]] = []
-        visited = set(initial_visited) if initial_visited else set()
-        base_domain = self._get_domain(start_uri)
+        visited = {_normalize_crawl_uri(u) for u in initial_visited} if initial_visited else set()
+        base_domain = self._get_domain(norm_start_uri)
+        want_anchors = bool(query_keywords or keyword_variations)
 
         if initial_visited:
             logger.info(f"Resuming with {len(initial_visited)} previously visited pages")
 
         # {uri: {'anchor_texts', 'seen_count', 'total_link_score',
-        #        'domain', 'is_same_domain'}}
+        #        'domain', 'is_same_domain', 'discovered_at_depth'}}
         link_registry: Dict[str, Dict] = {}
 
         # Hydra mode: addresses that came out of a feed or sitemap are
         # known-good content, so they enter pre-scored and go first.
         if hydra_uris:
             logger.info(f"Hydra mode: Injecting {len(hydra_uris)} priority URIs from feeds/sitemaps")
-            for uri in hydra_uris:
-                if uri not in visited:
+            for raw_uri in hydra_uris:
+                uri = _normalize_crawl_uri(raw_uri)
+                if uri and uri not in visited:
                     domain = self._get_domain(uri)
                     link_registry[uri] = {
                         'anchor_texts': ['[hydra]'],
@@ -2936,6 +4212,7 @@ class AsyncWebFetcher:
                         'domain': domain,
                         'is_same_domain': (domain == base_domain),
                         'from_hydra': True,
+                        'discovered_at_depth': 0,
                     }
 
         if query_keywords or keyword_variations:
@@ -2944,51 +4221,58 @@ class AsyncWebFetcher:
         logger.info(f"Starting intelligent crawl with depth={depth}, max_pages={max_pages}, primary_domain={base_domain}")
 
         # PHASE 1: Always fetch target URI first
-        logger.info(f"Phase 1: Fetching target URI: {start_uri}")
+        logger.info(f"Phase 1: Fetching target URI: {norm_start_uri}")
         html, links = await self.fetch_webpage(
-            start_uri,
+            norm_start_uri,
             extract_links=True,
-            extract_anchor_text=bool(query_keywords),
+            extract_anchor_text=want_anchors,
             cache_check_callback=cache_check_callback,
         )
 
         if html is None:
-            logger.error(f"Failed to fetch target URI {start_uri}")
+            logger.error(f"Failed to fetch target URI {norm_start_uri}")
             return []
 
         if not html:
             # A cache hit that stored no raw HTML: the page still counts,
             # but there is nothing to extract links from.
-            logger.warning(f"Got empty HTML for {start_uri} (likely from cache without raw_html), cannot extract links for virtual crawl")
+            logger.warning(f"Got empty HTML for {norm_start_uri} (likely from cache without raw_html), cannot extract links for virtual crawl")
 
-        if looks_like_feed(start_uri, html):
-            logger.warning(f"Skipping RSS/XML feed: {start_uri}")
+        if looks_like_feed(norm_start_uri, html):
+            logger.warning(f"Skipping RSS/XML feed: {norm_start_uri}")
             return []
 
-        target_page = await self._build_page(start_uri, html, links, 0)
-        await self._archive_page(page_callback, start_uri, html)
-        media_count = await self._attach_media(target_page, start_uri, html,
+        target_page = await self._build_page(norm_start_uri, html, links, 0)
+        await self._archive_page(page_callback, norm_start_uri, html)
+        media_count = await self._attach_media(target_page, norm_start_uri, html,
                                                mode, media_callback)
 
         target_page["score"] = self._score_page(target_page,
                                                 query_keywords=query_keywords)
         all_pages.append(target_page)
-        visited.add(start_uri)
+        visited.add(norm_start_uri)
+        redirected_start = self._redirect_targets.get(norm_start_uri)
+        if redirected_start:
+            visited.add(_normalize_crawl_uri(redirected_start))
 
         text = target_page["text"]
         logger.info(f"Crawled target page (depth 0, score {target_page['score']:.1f}): {len(text)} chars, {len(links)} links, {media_count} media extracted")
 
         if progress_callback:
-            await progress_callback(f"📄 **Fetched page 1**\n{target_page['title'][:50]}\n<{start_uri}>\n~{len(text)//4} tokens (estimated)")
+            await progress_callback(f"📄 **Fetched page 1**\n{target_page['title'][:50]}\n<{norm_start_uri}>\n~{len(text)//4} tokens (estimated)")
 
-        # PHASE 2: Register ALL links from target page
-        logger.info(f"Phase 2: Registering {len(links)} links from target page")
+        # PHASE 2: Register ALL links from target page (deduped per source page)
+        deduped_links = self._dedupe_page_links(links)
+        logger.info(f"Phase 2: Registering {len(deduped_links)} unique links from target page")
         same_domain_count = 0
         cross_domain_count = 0
-        for link in links:
+        for link_uri_item, anchor_text_item in deduped_links:
             is_same_domain = self._register_link(
-                link_registry, link, visited, base_domain,
-                query_keywords, keyword_variations)
+                link_registry,
+                {"uri": link_uri_item, "anchor_text": anchor_text_item},
+                visited, base_domain, query_keywords, keyword_variations,
+                discovered_at_depth=0,
+            )
             if is_same_domain is None:
                 continue
             if is_same_domain:
@@ -3014,103 +4298,128 @@ class AsyncWebFetcher:
             remaining = "unlimited" if max_pages < 0 else str(max_pages - len(all_pages))
             logger.info(f"Phase 4.{current_depth}: Crawling depth-{current_depth} links (max {remaining} more pages)")
 
-            candidates = self._scored_candidates(link_registry, visited)
-            if not candidates:
-                logger.info(f"No more unvisited links at depth {current_depth}")
-                break
-
-            _log_top_candidates(candidates, current_depth)
-
-            valid_candidates = self._eligible_candidates(
-                candidates, visited, len(all_pages), max_pages, query_keywords)
-            if not valid_candidates:
-                logger.info(f"No valid candidates at depth {current_depth}")
-                break
-
-            # Parallel fetching with a semaphore (fast_mode widens it).
-            semaphore = asyncio.Semaphore(self.max_page_workers)
-            if self.fast_mode and self.max_page_workers > 1:
-                logger.info(f"Parallel fetch: {len(valid_candidates)} pages with {self.max_page_workers} workers")
-
-            async def fetch_one(link_data):
-                """Fetch a single page under the semaphore."""
-                async with semaphore:
-                    link_uri = link_data['uri']
-                    try:
-                        html, child_links = await self.fetch_webpage(
-                            link_uri,
-                            extract_links=True,
-                            extract_anchor_text=bool(query_keywords),
-                            cache_check_callback=cache_check_callback,
-                        )
-                        return {'uri': link_uri, 'html': html,
-                                'child_links': child_links,
-                                'link_data': link_data, 'error': None}
-                    except Exception as e:
-                        return {'uri': link_uri, 'html': None,
-                                'child_links': [],
-                                'link_data': link_data, 'error': str(e)}
-
-            # Process each result as it lands rather than waiting for the
-            # whole wave: a slow page must not hold up the pages behind it.
-            fetch_tasks = [asyncio.create_task(fetch_one(c))
-                           for c in valid_candidates]
-            logger.info(f"Streaming {len(fetch_tasks)} fetches (processing as each completes)")
-
-            processed_count = 0
             pages_at_this_depth = 0
-            for coro in asyncio.as_completed(fetch_tasks):
-                result = await coro
-                if max_pages > 0 and len(all_pages) >= max_pages:
-                    logger.info(f"Reached max_pages limit ({max_pages}), stopping")
+            while max_pages <= 0 or len(all_pages) < max_pages:
+                candidates = self._scored_candidates(
+                    link_registry, visited, max_discovered_depth=current_depth - 1
+                )
+                if not candidates:
+                    logger.info(f"No more unvisited links at depth {current_depth}")
                     break
 
-                link_uri = result['uri']
-                html = result['html']
-                child_links = result['child_links']
-                processed_count += 1
+                _log_top_candidates(candidates, current_depth)
 
-                if not html:
-                    reason = f" ({result['error']})" if result['error'] else ""
-                    logger.warning(f"Skipping {link_uri} (fetch failed){reason}")
-                    continue
+                valid_candidates = self._eligible_candidates(
+                    candidates, visited, len(all_pages), max_pages,
+                    query_keywords, keyword_variations,
+                )
+                if not valid_candidates:
+                    logger.info(f"No valid candidates at depth {current_depth}")
+                    break
 
-                if looks_like_feed(link_uri, html):
-                    logger.warning(f"Skipping RSS/XML feed: {link_uri}")
-                    continue
+                # Parallel fetching with a semaphore (fast_mode widens it).
+                semaphore = asyncio.Semaphore(self.max_page_workers)
+                if self.fast_mode and self.max_page_workers > 1:
+                    logger.info(f"Parallel fetch: {len(valid_candidates)} pages with {self.max_page_workers} workers")
 
-                page_data = await self._build_page(link_uri, html,
-                                                   child_links, current_depth)
-                await self._archive_page(page_callback, link_uri, html)
-                media_count = await self._attach_media(
-                    page_data, link_uri, html, mode, media_callback)
+                async def fetch_one(link_data, _sem=semaphore):
+                    """Fetch a single page under the semaphore."""
+                    async with _sem:
+                        link_uri = link_data['uri']
+                        try:
+                            page_html, child_links = await self.fetch_webpage(
+                                link_uri,
+                                extract_links=True,
+                                extract_anchor_text=want_anchors,
+                                cache_check_callback=cache_check_callback,
+                            )
+                            return {'uri': link_uri, 'html': page_html,
+                                    'child_links': child_links,
+                                    'link_data': link_data, 'error': None}
+                        except Exception as e:
+                            return {'uri': link_uri, 'html': None,
+                                    'child_links': [],
+                                    'link_data': link_data, 'error': str(e)}
 
-                page_data["score"] = self._score_page(
-                    page_data, query_keywords=query_keywords)
-                all_pages.append(page_data)
-                pages_at_this_depth += 1
+                # Process each result as it lands rather than waiting for the
+                # whole wave: a slow page must not hold up the pages behind it.
+                fetch_tasks = [asyncio.create_task(fetch_one(c))
+                               for c in valid_candidates]
+                logger.info(f"Streaming {len(fetch_tasks)} fetches (processing as each completes)")
 
-                logger.info(f"Crawled {link_uri} (depth {current_depth}, score {page_data['score']:.1f}): {len(page_data['text'])} chars, {len(child_links)} links, {media_count} media")
+                processed_count = 0
+                try:
+                    for coro in asyncio.as_completed(fetch_tasks):
+                        result = await coro
+                        if max_pages > 0 and len(all_pages) >= max_pages:
+                            logger.info(f"Reached max_pages limit ({max_pages}), stopping")
+                            break
 
-                if progress_callback:
-                    await progress_callback(f"📄 **Fetched page {len(all_pages)}** (depth {current_depth})\n{page_data['title'][:50]}\n<{link_uri}>")
+                        link_uri = result['uri']
+                        page_html = result['html']
+                        child_links = result['child_links']
+                        processed_count += 1
 
-                # Register newly discovered links for the next wave.
-                for link in child_links:
-                    self._register_link(link_registry, link, visited,
-                                        base_domain, query_keywords,
-                                        keyword_variations)
+                        redirected = self._redirect_targets.get(link_uri)
+                        if redirected:
+                            visited.add(_normalize_crawl_uri(redirected))
 
-                if uris_total_callback:
-                    uris_total_callback(len(link_registry) + 1)
+                        if page_html is None:
+                            reason = f" ({result['error']})" if result['error'] else ""
+                            logger.warning(f"Skipping {link_uri} (fetch failed){reason}")
+                            continue
 
-            logger.info(f"Depth {current_depth} complete: processed {processed_count}/{len(fetch_tasks)} results, crawled {pages_at_this_depth} pages")
+                        if looks_like_feed(link_uri, page_html):
+                            logger.warning(f"Skipping RSS/XML feed: {link_uri}")
+                            continue
 
-            # Nothing came back at this depth, so a deeper pass has
-            # nothing to work from.
+                        page_data = await self._build_page(link_uri, page_html,
+                                                           child_links, current_depth)
+                        await self._archive_page(page_callback, link_uri, page_html)
+                        media_count = await self._attach_media(
+                            page_data, link_uri, page_html, mode, media_callback)
+
+                        page_data["score"] = self._score_page(
+                            page_data, query_keywords=query_keywords)
+                        all_pages.append(page_data)
+                        pages_at_this_depth += 1
+
+                        logger.info(f"Crawled {link_uri} (depth {current_depth}, score {page_data['score']:.1f}): {len(page_data['text'])} chars, {len(child_links)} links, {media_count} media")
+
+                        if progress_callback:
+                            await progress_callback(f"📄 **Fetched page {len(all_pages)}** (depth {current_depth})\n{page_data['title'][:50]}\n<{link_uri}>")
+
+                        # Register newly discovered links for the next wave (deduped per source page).
+                        for child_uri, child_anchor in self._dedupe_page_links(child_links):
+                            self._register_link(
+                                link_registry,
+                                {"uri": child_uri, "anchor_text": child_anchor},
+                                visited, base_domain, query_keywords,
+                                keyword_variations,
+                                discovered_at_depth=current_depth,
+                            )
+
+                        if uris_total_callback:
+                            uris_total_callback(len(link_registry) + 1)
+                finally:
+                    pending = [t for t in fetch_tasks if not t.done()]
+                    for t in pending:
+                        t.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+
+                logger.info(f"Depth {current_depth} sub-wave complete: processed {processed_count}/{len(fetch_tasks)} results, crawled {pages_at_this_depth} pages so far")
+
+            # Stop when nothing came back at this depth and no eligible
+            # unvisited candidates remain anywhere in the registry.
             if pages_at_this_depth == 0:
-                logger.info("No pages crawled at this depth - stopping crawl")
-                break
+                remaining_any = self._scored_candidates(link_registry, visited)
+                if not self._eligible_candidates(
+                    remaining_any, set(visited), len(all_pages), max_pages,
+                    query_keywords, keyword_variations,
+                ):
+                    logger.info("No pages crawled at this depth and no eligible candidates remain - stopping crawl")
+                    break
 
         return self._finalize_results(all_pages)
 
@@ -3132,7 +4441,8 @@ class AsyncWebFetcher:
         reserve_tokens: int = 1000
     ) -> list:
         """
-        Select highest-value pages that fit within token budget using greedy knapsack algorithm.
+        Select highest-value pages that fit within token budget using greedy
+        knapsack with best-single comparison (2-approximation for 0/1 knapsack).
 
         Args:
             pages: List of page dicts with 'score', 'tokens', 'uri', 'title', 'text' keys
@@ -3155,35 +4465,58 @@ class AsyncWebFetcher:
         # Calculate value/token ratio for each page (efficiency metric)
         pages_with_ratio = []
         for page in pages:
-            tokens = page.get('tokens', len(page.get('text', '')) // 4)  # Fallback estimate
-            score = page.get('score', 0)
-            if tokens > 0:
+            raw_tokens = page.get('tokens')
+            if raw_tokens is None:
+                text = page.get('text') or ''
+                tokens = max(1, len(text) // 4) if text else 0
+            else:
+                tokens = raw_tokens
+            if tokens < 0:
+                continue
+            score = page.get('score')
+            score = 0.0 if score is None else float(score)
+            if tokens == 0:
+                ratio = float('inf') if score > 0 else 0.0
+            else:
                 ratio = score / tokens
-                pages_with_ratio.append({
-                    **page,
-                    'tokens': tokens,
-                    'value_per_token': ratio
-                })
+            pages_with_ratio.append({
+                **page,
+                'tokens': tokens,
+                'score': score,
+                'value_per_token': ratio,
+            })
 
         if not pages_with_ratio:
             return []
 
         # Greedy algorithm: Sort by value/token ratio (descending)
-        # This maximizes value while minimizing token usage
-        pages_with_ratio.sort(key=lambda p: p['value_per_token'], reverse=True)
+        pages_with_ratio.sort(key=lambda p: (p['value_per_token'], p['score']), reverse=True)
 
         # Select pages greedily until budget exhausted
-        selected = []
+        greedy_selected = []
         total_tokens = 0
 
         for page in pages_with_ratio:
             page_tokens = page['tokens']
+            page_title = page.get('title') or 'Untitled'
             if total_tokens + page_tokens <= effective_budget:
-                selected.append(page)
+                greedy_selected.append(page)
                 total_tokens += page_tokens
-                logger.debug(f"Selected page: {page['title']} (score={page['score']:.1f}, tokens={page_tokens}, ratio={page['value_per_token']:.3f})")
+                logger.debug(f"Selected page: {page_title} (score={page['score']:.1f}, tokens={page_tokens}, ratio={page['value_per_token']:.3f})")
             else:
-                logger.debug(f"Skipped page: {page['title']} (would exceed budget: {total_tokens + page_tokens} > {effective_budget})")
+                logger.debug(f"Skipped page: {page_title} (would exceed budget: {total_tokens + page_tokens} > {effective_budget})")
+
+        # 2-approximation for 0/1 knapsack: compare greedy total score against
+        # the highest-scoring single page that fits within effective_budget.
+        fitting = [p for p in pages_with_ratio if p['tokens'] <= effective_budget]
+        best_single = max(fitting, key=lambda p: p['score']) if fitting else None
+        greedy_score = sum(p['score'] for p in greedy_selected)
+
+        if best_single is not None and best_single['score'] > greedy_score:
+            selected = [best_single]
+            total_tokens = best_single['tokens']
+        else:
+            selected = greedy_selected
 
         # Sort selected pages by score (highest first) for presentation
         selected.sort(key=lambda p: p['score'], reverse=True)
