@@ -42,8 +42,10 @@ MODEL_FAILED = "Error: our model did not answer."
 
 # One activity turn a room at a time (a start, an answer, a cancel): two
 # answers arriving together each read the same step & both advanced it,
-# & two starts each made a state. In memory, one lock a room.
+# & two starts each made a state. In memory, one lock a room, evicted once
+# no turn holds or waits on it.
 _turns = {}
+_turns_refs = {}
 _turns_guard = threading.Lock()
 
 
@@ -51,11 +53,47 @@ def one_turn_a_room(turn):
     @functools.wraps(turn)
     def in_turn(room_name, *args, **kwargs):
         with _turns_guard:
-            lock = _turns.setdefault(room_name, threading.RLock())
-        with lock:
-            return turn(room_name, *args, **kwargs)
+            lock = _turns.get(room_name)
+            if lock is None:
+                lock = threading.RLock()
+                _turns[room_name] = lock
+            _turns_refs[room_name] = _turns_refs.get(room_name, 0) + 1
+        try:
+            with lock:
+                return turn(room_name, *args, **kwargs)
+        finally:
+            with _turns_guard:
+                remaining = _turns_refs.get(room_name, 1) - 1
+                if remaining <= 0:
+                    _turns_refs.pop(room_name, None)
+                    if _turns.get(room_name) is lock:
+                        _turns.pop(room_name, None)
+                else:
+                    _turns_refs[room_name] = remaining
 
     return in_turn
+
+
+def _chain_message(room_id, room_name, message):
+    """Best-effort provenance chain entry for a persisted activity Message."""
+    try:
+        import chain
+
+        kind = (
+            "assistant"
+            if str(getattr(message, "username", "") or "").startswith("System")
+            else "user"
+        )
+        chain.append(
+            room_id,
+            room_name,
+            kind,
+            messageId=message.id,
+            username=message.username,
+            contentSha256=chain.sha256_text(message.content),
+        )
+    except Exception:  # noqa: BLE001 — best effort, matching app.py
+        pass
 
 
 # Our activity engine: one learner's answer & the walk to the next question,
@@ -111,13 +149,16 @@ def get_activity_content(file_path):
             f"File must be in research/ directory and end with .yaml: {file_path}"
         )
 
-    # Additional safety check - ensure resolved path is still in research dir
-    full_path = os.path.abspath(normalized_path)
-    research_dir = os.path.abspath("research/")
-    if not full_path.startswith(research_dir):
+    # Additional safety check - resolve symlinks and ensure path stays in research/
+    real_path = os.path.realpath(normalized_path)
+    real_research = os.path.realpath("research")
+    if (
+        os.path.commonpath([real_research, real_path]) != real_research
+        or real_path == real_research
+    ):
         raise ValueError(f"Path traversal attempt detected: {file_path}")
 
-    with open(normalized_path, "r") as file:
+    with open(real_path, "r") as file:
         activity_yaml = file.read()
 
     return yaml.safe_load(activity_yaml)
@@ -165,63 +206,91 @@ def complete_activity(activity_state, room_name, username, feedback_model="MODEL
 
 @one_turn_a_room
 def start_activity(room_name, s3_file_path, username):
-    activity_content = get_activity_content(s3_file_path)
-
     with app.app_context():
-        # Save the initial state to the database
-        room = get_room(room_name)
-        if ActivityState.query.filter_by(room_id=room.id).first():
-            # A second state beside the first left the room with two games.
+        created_state_id = None
+        try:
+            activity_content = get_activity_content(s3_file_path)
+
+            # Save the initial state to the database
+            room = get_room(room_name)
+            if ActivityState.query.filter_by(room_id=room.id).first():
+                # A second state beside the first left the room with two games.
+                socketio.emit(
+                    "chat_message",
+                    {
+                        "id": notice_id(),
+                        "username": "System",
+                        "content": "_An activity is already running here. "
+                        "`/activity cancel` ends it._",
+                    },
+                    room=room_name,
+                )
+                return
+            initial_section = activity_content["sections"][0]
+            initial_step = initial_section["steps"][0]
+
+            activity_state = ActivityState(
+                room_id=room.id,
+                section_id=initial_section["section_id"],
+                step_id=initial_step["step_id"],
+                max_attempts=activity_content.get("default_max_attempts_per_step", 3),
+                s3_file_path=s3_file_path,  # a research/ path; the column keeps its old name
+            )
+            db.session.add(activity_state)
+            db.session.commit()
+            created_state_id = activity_state.id
+
+            # Get model configuration from activity content if specified
+            # Default to MODEL_0 (Hermes) for both - fast, accurate, and always available
+            classifier_model = activity_content.get("classifier_model", "MODEL_0")
+            feedback_model = activity_content.get("feedback_model", "MODEL_0")
+
+            # Loop through steps until a question is found or the end is reached
+            loop_through_steps_until_question(
+                activity_content,
+                activity_state,
+                room_name,
+                username,
+                classifier_model=classifier_model,
+                feedback_model=feedback_model,
+            )
+
+            # Emit activity status update only if the activity is still active
+            # (a content-only activity may have completed inside the walk)
+            current_state = ActivityState.query.filter_by(room_id=room.id).first()
+            if current_state:
+                socketio.emit(
+                    "activity_status",
+                    {
+                        "active": True,
+                        "activity_name": current_state.s3_file_path,
+                        "section_id": current_state.section_id,
+                        "step_id": current_state.step_id,
+                    },
+                    room=room_name,
+                )
+        except Exception:
+            traceback.print_exc()
+            db.session.rollback()
+            if created_state_id is not None:
+                try:
+                    orphan = db.session.get(ActivityState, created_state_id)
+                    if orphan is not None:
+                        db.session.delete(orphan)
+                        db.session.commit()
+                except Exception:
+                    traceback.print_exc()
+                    db.session.rollback()
             socketio.emit(
                 "chat_message",
                 {
                     "id": notice_id(),
                     "username": "System",
-                    "content": "_An activity is already running here. "
-                    "`/activity cancel` ends it._",
+                    "content": "_Could not start this activity._",
                 },
                 room=room_name,
             )
-            return
-        initial_section = activity_content["sections"][0]
-        initial_step = initial_section["steps"][0]
-
-        activity_state = ActivityState(
-            room_id=room.id,
-            section_id=initial_section["section_id"],
-            step_id=initial_step["step_id"],
-            max_attempts=activity_content.get("default_max_attempts_per_step", 3),
-            s3_file_path=s3_file_path,  # a research/ path; the column keeps its old name
-        )
-        db.session.add(activity_state)
-        db.session.commit()
-
-        # Get model configuration from activity content if specified
-        # Default to MODEL_0 (Hermes) for both - fast, accurate, and always available
-        classifier_model = activity_content.get("classifier_model", "MODEL_0")
-        feedback_model = activity_content.get("feedback_model", "MODEL_0")
-
-        # Loop through steps until a question is found or the end is reached
-        loop_through_steps_until_question(
-            activity_content,
-            activity_state,
-            room_name,
-            username,
-            classifier_model=classifier_model,
-            feedback_model=feedback_model,
-        )
-
-        # Emit activity status update
-        socketio.emit(
-            "activity_status",
-            {
-                "active": True,
-                "activity_name": s3_file_path,
-                "section_id": initial_section["section_id"],
-                "step_id": initial_step["step_id"],
-            },
-            room=room_name,
-        )
+            socketio.emit("activity_status", {"active": False}, room=room_name)
 
 
 @one_turn_a_room
@@ -288,6 +357,7 @@ def display_activity_metadata(room_name, username):
         )
         db.session.add(new_message)
         db.session.commit()
+        _chain_message(room.id, room_name, new_message)
 
         socketio.emit(
             "chat_message",
@@ -359,13 +429,20 @@ def keep_inline_images(content, room_id, username):
     when there are none or saving fails (the plot still shows)."""
     if "base64," not in (content or ""):
         return content
+    savepoint = db.session.begin_nested()
     try:
         from blob_store import inline_images_to_attachments
 
-        return inline_images_to_attachments(content, room_id, username)[0]
+        result = inline_images_to_attachments(content, room_id, username)[0]
+        if savepoint.is_active:
+            savepoint.commit()
+        return result
     except Exception:
         traceback.print_exc()
-        db.session.rollback()
+        if savepoint.is_active:
+            savepoint.rollback()
+        elif not db.session.is_active:
+            db.session.rollback()
         return content
 
 
@@ -387,6 +464,7 @@ class RoomIO(activity_engine.ActivityIO):
         new_message = Message(username=username, content=content, room_id=self.room.id)
         db.session.add(new_message)
         db.session.commit()
+        _chain_message(self.room.id, self.room_name, new_message)
         socketio.emit(
             "chat_message",
             {
@@ -509,6 +587,7 @@ def display_activity_info(room_name, username, model="MODEL_0"):
             )
             db.session.add(new_message)
             db.session.commit()
+            _chain_message(room.id, room_name, new_message)
 
             socketio.emit(
                 "chat_message",
@@ -571,15 +650,6 @@ get_next_step = activity_engine.get_next_step
 
 # Categorize the user's response.
 def categorize_response(question, response, buckets, tokens_for_ai, model="MODEL_0"):
-    # Use provided model or fall back to default
-    if model and model != "None":
-        openai_client, model_name = get_openai_client_and_model(model)
-    else:
-        openai_client, model_name = get_openai_client_and_model()
-    messages = _categorize_messages(question, response, buckets, tokens_for_ai)
-
-    simple_format = "BUCKET:" not in messages[0]["content"]
-
     # A classifier model answers first when one is configured: the step's
     # tokens_for_ai are its instructions, the bucket list its choice set,
     # question + response its state. It fails OPEN onto the chat path: an
@@ -593,6 +663,13 @@ def categorize_response(question, response, buckets, tokens_for_ai, model="MODEL
             return got
 
     try:
+        # Use provided model or fall back to default
+        if model and model != "None":
+            openai_client, model_name = get_openai_client_and_model(model)
+        else:
+            openai_client, model_name = get_openai_client_and_model()
+        messages = _categorize_messages(question, response, buckets, tokens_for_ai)
+        simple_format = "BUCKET:" not in messages[0]["content"]
         create_kwargs = dict(
             model=model_name,
             messages=messages,

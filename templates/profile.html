@@ -59,19 +59,22 @@
 <script>
 {% if user %}
     const currentUsername = {{ user.display_name|tojson }};
+    const usernameInput = document.getElementById('new-username');
     const indicator = document.getElementById('availability-indicator');
     const submitBtn = document.getElementById('update-username-btn');
     const formatHint = indicator.textContent;
     let checkTimeout;
+    let checkSeq = 0;
 
     function setIndicator(text, ok) {
         indicator.textContent = text;
         indicator.style.color = ok === undefined ? '' : (ok ? 'var(--text-success)' : 'var(--text-error)');
     }
 
-    document.getElementById('new-username').addEventListener('input', function (e) {
+    usernameInput.addEventListener('input', function (e) {
         const username = e.target.value.trim();
         clearTimeout(checkTimeout);
+        const seq = ++checkSeq;
         submitBtn.disabled = true;
 
         if (!username || username === currentUsername) {
@@ -86,11 +89,15 @@
         checkTimeout = setTimeout(async () => {
             try {
                 const response = await fetch(`/api/check-username?username=${encodeURIComponent(username)}`);
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
                 const data = await response.json();
+                if (seq !== checkSeq || usernameInput.value.trim() !== username) return;
                 setIndicator(data.available ? '✓ Available' : '✗ Already taken', !!data.available);
                 submitBtn.disabled = !data.available;
             } catch (error) {
+                if (seq !== checkSeq || usernameInput.value.trim() !== username) return;
                 setIndicator('Could not check availability. Please try again.', false);
+                submitBtn.disabled = true;
             }
         }, 500);
     });
@@ -150,13 +157,23 @@
             say('Guest name cannot be empty.', false);
             return;
         }
-        localStorage.setItem(GUEST_USERNAME_KEY, newName);
+        try {
+            localStorage.setItem(GUEST_USERNAME_KEY, newName);
+        } catch (err) {
+            say('Could not save your guest name because browser storage is unavailable.', false);
+            return;
+        }
         refreshGuestName();
         say('Saved. Rooms you open from now on use it.', true);
     });
 
     document.getElementById('clear-guest-btn').addEventListener('click', function () {
-        localStorage.removeItem(GUEST_USERNAME_KEY);
+        try {
+            localStorage.removeItem(GUEST_USERNAME_KEY);
+        } catch (err) {
+            say('Could not clear your guest name because browser storage is unavailable.', false);
+            return;
+        }
         refreshGuestName();
         say('Forgotten. Chat will ask for a name next time.', true);
     });

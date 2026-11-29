@@ -1,14 +1,19 @@
 """Sign in by email code, sign out & display-name changes (JSON API)."""
 
 import re
+import time
 
 from flask import Blueprint, jsonify, request, session
+from sqlalchemy.exc import IntegrityError
 
 import auth
 from models import User, db
 from throttle import Throttle, too_many
 
 bp = Blueprint("accounts", __name__)
+
+# How long a verified email stays claimable before requiring a new OTP.
+PENDING_EMAIL_TTL = 900
 
 
 # Authentication endpoints
@@ -116,6 +121,7 @@ def verify_otp():
         # New user - needs to claim display name
         # Store email in session temporarily
         session["pending_email"] = email
+        session["pending_email_at"] = time.time()
         return jsonify({"success": True, "needs_display_name": True, "email": email})
 
 
@@ -124,9 +130,23 @@ def claim_name():
     """Claim display name for new user (after OTP verification)"""
     display_name = text(json_body(), "display_name")
     email = session.get("pending_email")
+    pending_at = session.get("pending_email_at")
 
     if not email:
         return jsonify({"error": "No pending email verification"}), 400
+
+    if (
+        not isinstance(pending_at, (int, float))
+        or time.time() - pending_at > PENDING_EMAIL_TTL
+    ):
+        session.pop("pending_email", None)
+        session.pop("pending_email_at", None)
+        return (
+            jsonify(
+                {"error": "Email verification expired. Please request a new code."}
+            ),
+            400,
+        )
 
     if not display_name:
         return jsonify({"error": "Display name is required"}), 400
@@ -142,6 +162,9 @@ def claim_name():
             400,
         )
 
+    if auth.is_reserved_display_name(display_name):
+        return jsonify({"error": "Display name is reserved"}), 400
+
     # Create user
     user, error = auth.create_user(email, display_name)
     if error:
@@ -152,6 +175,7 @@ def claim_name():
 
     # Clear pending email
     session.pop("pending_email", None)
+    session.pop("pending_email_at", None)
 
     return jsonify(
         {
@@ -195,8 +219,13 @@ def check_username():
     if not re.match(r"^[a-zA-Z0-9_-]{3,50}$", username):
         return jsonify({"available": False, "error": "Invalid format"}), 400
 
-    # Check if username exists
-    existing_user = User.query.filter_by(display_name=username).first()
+    if auth.is_reserved_display_name(username):
+        return jsonify({"available": False})
+
+    # Check if username exists (case-insensitive)
+    existing_user = User.query.filter(
+        db.func.lower(User.display_name) == username.lower()
+    ).first()
 
     return jsonify({"available": existing_user is None})
 
@@ -222,14 +251,23 @@ def update_username():
             400,
         )
 
-    # Check if username is already taken
-    existing_user = User.query.filter_by(display_name=new_username).first()
+    if auth.is_reserved_display_name(new_username):
+        return jsonify({"error": "Display name is reserved"}), 400
+
+    # Check if username is already taken (case-insensitive)
+    existing_user = User.query.filter(
+        db.func.lower(User.display_name) == new_username.lower()
+    ).first()
     if existing_user and existing_user.id != user.id:
         return jsonify({"error": "Username is already taken"}), 400
 
     # Update username
     user.display_name = new_username
-    db.session.commit()
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({"error": "Username is already taken"}), 400
 
     return jsonify(
         {

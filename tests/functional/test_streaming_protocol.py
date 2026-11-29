@@ -83,7 +83,7 @@ class StreamingProtocolTest(unittest.TestCase):
                 import app
 
                 # Mock message creation
-                mock_message = MagicMock()
+                mock_message = MagicMock(deleted_at=None, superseded_by_id=None)
                 mock_message.id = 123
                 mock_message.content = ""
 
@@ -186,7 +186,7 @@ class StreamingProtocolTest(unittest.TestCase):
             ):
                 import app
 
-                mock_message = MagicMock()
+                mock_message = MagicMock(deleted_at=None, superseded_by_id=None)
                 mock_message.id = 123
                 mock_message.content = ""
                 with patch.object(app.db.session, "add"), patch.object(
@@ -262,7 +262,7 @@ class StreamingProtocolTest(unittest.TestCase):
                 import app
 
                 # Mock message creation
-                mock_message = MagicMock()
+                mock_message = MagicMock(deleted_at=None, superseded_by_id=None)
                 mock_message.id = 999
                 mock_message.content = ""
                 mock_message.is_base64_image.return_value = False
@@ -374,7 +374,7 @@ class StreamingProtocolTest(unittest.TestCase):
             ):
                 import app
 
-                mock_message = MagicMock()
+                mock_message = MagicMock(deleted_at=None, superseded_by_id=None)
                 mock_message.id = 555
                 mock_message.content = ""
 
@@ -444,7 +444,7 @@ class StreamingProtocolTest(unittest.TestCase):
             ):
                 import app
 
-                mock_message = MagicMock()
+                mock_message = MagicMock(deleted_at=None, superseded_by_id=None)
                 mock_message.id = 444
 
                 with patch.object(app.db.session, "add"), patch.object(

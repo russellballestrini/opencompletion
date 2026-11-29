@@ -18,29 +18,44 @@ async function initVisionCapability() {
     }
 }
 
-// Generate a simple hash for caching
+// Generate a hash over the full string (length + two 32-bit hashes) for caching
 function hashString(str) {
-    let hash = 0;
-    for (let i = 0; i < Math.min(str.length, 1000); i++) {
-        hash = ((hash << 5) - hash) + str.charCodeAt(i);
-        hash |= 0;
+    const s = String(str || '');
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b1;
+    for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        h1 = Math.imul(h1 ^ c, 0x01000193);
+        h2 = Math.imul(h2 ^ c, 0x85ebca6b);
     }
-    return hash.toString();
+    return `${s.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
 }
 
-// Check if URL is an external image URL
-function isExternalImageUrl(src) {
+// Check if URL is a same-origin image URL (fetched directly, never via CORS proxy)
+function isSameOriginImageUrl(src) {
     if (!src) return false;
     if (src.startsWith('data:')) return false;
     try {
-        const url = new URL(src);
-        return url.protocol === 'http:' || url.protocol === 'https:';
+        const url = new URL(src, window.location.href);
+        return (url.protocol === 'http:' || url.protocol === 'https:') && url.origin === window.location.origin;
     } catch {
         return false;
     }
 }
 
-// Fetch external image via CORS proxy and convert to base64
+// Check if URL is a cross-origin external image URL
+function isExternalImageUrl(src) {
+    if (!src) return false;
+    if (src.startsWith('data:')) return false;
+    try {
+        const url = new URL(src, window.location.href);
+        return (url.protocol === 'http:' || url.protocol === 'https:') && url.origin !== window.location.origin;
+    } catch {
+        return false;
+    }
+}
+
+// Fetch image (directly if same-origin, via CORS proxy if cross-origin) and convert to base64
 async function fetchImageAsBase64(imageUrl) {
     const cacheKey = hashString(imageUrl);
     if (imageBase64Cache.has(cacheKey)) {
@@ -48,9 +63,11 @@ async function fetchImageAsBase64(imageUrl) {
     }
 
     try {
-        // Use CORS proxy for ethical fetching (handles robots.txt server-side)
-        const proxyUrl = `${CORS_PROXY_URL}?uri_target=${encodeURIComponent(imageUrl)}`;
-        const response = await fetch(proxyUrl);
+        // Fetch same-origin images directly so private-room URLs never leak to the CORS proxy.
+        const fetchUrl = isSameOriginImageUrl(imageUrl)
+            ? imageUrl
+            : `${CORS_PROXY_URL}?uri_target=${encodeURIComponent(imageUrl)}`;
+        const response = await fetch(fetchUrl);
 
         if (!response.ok) {
             if (response.status === 403) {
@@ -85,12 +102,12 @@ async function fetchImageAsBase64(imageUrl) {
     }
 }
 
-// Get base64 image data (handles both base64 and external URLs)
+// Get base64 image data (handles base64, same-origin, and external URLs)
 async function getImageBase64(imgSrc) {
     if (imgSrc.startsWith('data:image')) {
         return imgSrc;
     }
-    if (isExternalImageUrl(imgSrc)) {
+    if (isSameOriginImageUrl(imgSrc) || isExternalImageUrl(imgSrc)) {
         return await fetchImageAsBase64(imgSrc);
     }
     return null;
@@ -140,24 +157,29 @@ function setupImageHoverDescriptions() {
         if (img.tagName !== 'IMG') return;
         if (!img.src) return;
 
-        // Handle both base64 and external URLs
+        // Handle base64, same-origin, and external URLs
         const isBase64 = img.src.startsWith('data:image');
+        const isSameOrigin = isSameOriginImageUrl(img.src);
         const isExternal = isExternalImageUrl(img.src);
-        if (!isBase64 && !isExternal) return;
+        if (!isBase64 && !isSameOrigin && !isExternal) return;
 
         if (img.dataset.visionProcessing || img.dataset.visionDone) return;
 
         // Mark as processing to avoid duplicate requests
+        const hadTitle = img.hasAttribute('title');
+        const previousTitle = img.getAttribute('title');
         img.dataset.visionProcessing = 'true';
         img.style.cursor = 'wait';
-        img.title = isExternal ? 'Fetching image...' : 'Generating description...';
+        img.title = (isExternal || isSameOrigin) ? 'Fetching image...' : 'Generating description...';
 
         const description = await getImageDescription(img.src);
         if (description) {
             img.title = description;
             img.alt = description;
+        } else if (hadTitle) {
+            img.setAttribute('title', previousTitle);
         } else {
-            img.title = '';
+            img.removeAttribute('title');
         }
 
         img.style.cursor = '';

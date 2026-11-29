@@ -16,13 +16,13 @@ RUN pip install --require-hashes -r requirements-pip.lock \
 
 COPY . .
 
-# Run as a normal user; instance/ holds our SQLite database.
+# Run as a normal user; only instance/ (SQLite database) is writable at runtime.
 RUN useradd --create-home opencompletion \
-    && mkdir -p instance \
-    && chown -R opencompletion /opt/server
+    && mkdir -p /opt/server/instance \
+    && chown -R opencompletion:opencompletion /opt/server/instance
 USER opencompletion
 
 EXPOSE 5001
 
 # Load vars.sh when mounted, create any missing tables, then serve.
-CMD ["sh", "-c", "if [ -f vars.sh ]; then . ./vars.sh; fi; python init_db.py && exec python app.py"]
+CMD ["sh", "-c", "set -e; if [ -f vars.sh ]; then . ./vars.sh; fi; OPENCOMPLETION_SKIP_MODEL_MAP=1 python init_db.py && exec python app.py"]

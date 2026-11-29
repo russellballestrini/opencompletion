@@ -5,6 +5,7 @@ jobs:
     runs-on:
     - self-hosted
     - build
+    timeout-minutes: 20
     steps:
     - name: checkout
       uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -19,12 +20,11 @@ jobs:
     env:
       SQLALCHEMY_DATABASE_URI: 'sqlite:///:memory:'
       TESTING: '1'
-      MODEL_ENDPOINT_0: https://hermes.ai.unturf.com/v1
-      MODEL_API_KEY_0: dummy
   functional_tests:
     runs-on:
     - self-hosted
     - build
+    timeout-minutes: 20
     steps:
     - name: checkout
       uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -39,12 +39,11 @@ jobs:
     env:
       SQLALCHEMY_DATABASE_URI: 'sqlite:///:memory:'
       TESTING: '1'
-      MODEL_ENDPOINT_0: https://hermes.ai.unturf.com/v1
-      MODEL_API_KEY_0: dummy
   integration_tests:
     runs-on:
     - self-hosted
     - build
+    timeout-minutes: 20
     steps:
     - name: checkout
       uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -59,12 +58,11 @@ jobs:
     env:
       SQLALCHEMY_DATABASE_URI: 'sqlite:///:memory:'
       TESTING: '1'
-      MODEL_ENDPOINT_0: https://hermes.ai.unturf.com/v1
-      MODEL_API_KEY_0: dummy
   validate_yaml:
     runs-on:
     - self-hosted
     - build
+    timeout-minutes: 20
     steps:
     - name: checkout
       uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -80,12 +78,11 @@ jobs:
     env:
       SQLALCHEMY_DATABASE_URI: 'sqlite:///:memory:'
       TESTING: '1'
-      MODEL_ENDPOINT_0: https://hermes.ai.unturf.com/v1
-      MODEL_API_KEY_0: dummy
   lint_syntax:
     runs-on:
     - self-hosted
     - build
+    timeout-minutes: 20
     steps:
     - name: checkout
       uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -96,12 +93,10 @@ jobs:
         pip install --require-hashes -r requirements-pip.lock
         pip install --require-hashes -r requirements-lint.lock
         source venv/bin/activate
-        flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics --exclude=venv
+        flake8 . --count --select=E9,F63,F7,F82,F401,F811,F841 --show-source --statistics
     env:
       SQLALCHEMY_DATABASE_URI: 'sqlite:///:memory:'
       TESTING: '1'
-      MODEL_ENDPOINT_0: https://hermes.ai.unturf.com/v1
-      MODEL_API_KEY_0: dummy
     needs:
     - unit_tests
     - functional_tests
@@ -111,6 +106,7 @@ jobs:
     runs-on:
     - self-hosted
     - build
+    timeout-minutes: 20
     steps:
     - name: checkout
       uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -121,13 +117,11 @@ jobs:
         pip install --require-hashes -r requirements-pip.lock
         pip install --require-hashes -r requirements-lint.lock
         source venv/bin/activate
-        black --check --diff --exclude=venv . || true
-        flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics --exclude=venv
+        black --check --diff .
+        flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
     env:
       SQLALCHEMY_DATABASE_URI: 'sqlite:///:memory:'
       TESTING: '1'
-      MODEL_ENDPOINT_0: https://hermes.ai.unturf.com/v1
-      MODEL_API_KEY_0: dummy
     needs:
     - unit_tests
     - functional_tests

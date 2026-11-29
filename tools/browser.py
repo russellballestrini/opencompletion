@@ -56,7 +56,10 @@ def resolve(sid, data):
     it was asked of may answer. True when an answer was taken."""
     if not isinstance(data, dict):
         return False
-    entry = _pending.get(data.get("request_id"))
+    req_id = data.get("request_id")
+    if not isinstance(req_id, str):
+        return False
+    entry = _pending.get(req_id)
     if entry is None or entry[0] != sid or entry[1].ready():
         return False
     result = data.get("result")

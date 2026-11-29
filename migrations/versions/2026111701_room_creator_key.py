@@ -32,7 +32,56 @@ def upgrade():
         )
 
 
+def _read_sqlite_sequence(conn, table):
+    has_seq = conn.execute(
+        sa.text(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'"
+        )
+    ).scalar()
+    if not has_seq:
+        return 0
+    seq = conn.execute(
+        sa.text("SELECT seq FROM sqlite_sequence WHERE name = :t"), {"t": table}
+    ).scalar()
+    return seq or 0
+
+
+def _restore_sqlite_sequence(conn, table, prev_seq):
+    max_id = (
+        conn.execute(sa.text(f"SELECT coalesce(max(id), 0) FROM {table}")).scalar() or 0
+    )
+    target = max(prev_seq, max_id)
+    if target <= 0:
+        return
+    has_seq = conn.execute(
+        sa.text(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'"
+        )
+    ).scalar()
+    if not has_seq:
+        return
+    existing = conn.execute(
+        sa.text("SELECT seq FROM sqlite_sequence WHERE name = :t"), {"t": table}
+    ).fetchall()
+    if not existing:
+        conn.execute(
+            sa.text("INSERT INTO sqlite_sequence (name, seq) VALUES (:t, :s)"),
+            {"t": table, "s": target},
+        )
+    elif existing[0][0] < target:
+        conn.execute(
+            sa.text("UPDATE sqlite_sequence SET seq = :s WHERE name = :t"),
+            {"t": table, "s": target},
+        )
+
+
 def downgrade():
-    with op.batch_alter_table("room", schema=None) as batch_op:
+    conn = op.get_bind()
+    is_sqlite = conn.dialect.name == "sqlite"
+    prev_seq = _read_sqlite_sequence(conn, "room") if is_sqlite else 0
+    batch_kwargs = {"table_kwargs": {"sqlite_autoincrement": True}} if is_sqlite else {}
+    with op.batch_alter_table("room", schema=None, **batch_kwargs) as batch_op:
         batch_op.drop_index(batch_op.f("ix_room_creator_key"))
         batch_op.drop_column("creator_key")
+    if is_sqlite:
+        _restore_sqlite_sequence(conn, "room", prev_seq)

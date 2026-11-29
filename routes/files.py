@@ -28,7 +28,7 @@ from blob_store import (
 )
 from models import Attachment, Room, db
 from routes.rooms import room_access_denied
-from throttle import Throttle, client_ip
+from throttle import Throttle, too_many
 
 bp = Blueprint("files", __name__)
 
@@ -54,6 +54,12 @@ def upload_attachment(room_name):
     request.max_content_length = max_bytes() + MULTIPART_OVERHEAD
     if (request.content_length or 0) > request.max_content_length:
         return _too_big()
+
+    # Throttle before parsing/buffering up to 7 MB of multipart payload.
+    refused = too_many(UPLOAD_THROTTLE, "uploads")
+    if refused:
+        return refused
+
     try:
         upload = request.files.get("file")
     except RequestEntityTooLarge:
@@ -65,20 +71,6 @@ def upload_attachment(room_name):
         return _too_big()
     if not data:
         return jsonify({"error": "That file is empty."}), 400
-
-    retry_after = UPLOAD_THROTTLE.hit(client_ip())
-    if retry_after:
-        minutes = -(-retry_after // 60)
-        response = jsonify(
-            {
-                "error": f"Too many uploads from your address: "
-                f"{UPLOAD_THROTTLE.count} per {UPLOAD_THROTTLE.seconds // 60} "
-                f"minutes. Try again in {minutes} minute"
-                f"{'' if minutes == 1 else 's'}."
-            }
-        )
-        response.headers["Retry-After"] = str(retry_after)
-        return response, 429
 
     username = user.display_name if user else "guest"
     attachment = save_attachment(

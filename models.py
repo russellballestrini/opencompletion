@@ -107,7 +107,9 @@ class Room(db.Model):
     )
     created_at = db.Column(db.DateTime, default=utcnow, nullable=False)
     updated_at = db.Column(db.Integer, default=epoch_now, nullable=False)
-    forked_from_id = db.Column(db.Integer, db.ForeignKey("room.id"), nullable=True)
+    forked_from_id = db.Column(
+        db.Integer, db.ForeignKey("room.id", ondelete="SET NULL"), nullable=True
+    )
     # A guest's room: sha256 of the key kept in the session of the browser
     # that made it (auth.guest_room_key), which may archive or delete it &
     # claims it on signing in. Never set once a room has an owner.

@@ -130,7 +130,10 @@ def follow_ups(harness):
 
 def test_a_message_sent_mid_round_is_read_by_that_reply(harness):
     harness.scripts += [[search_call()], [delta("Done, and noted.")]]
-    harness.during_round.append(harness.send("also check y", 41))
+    # Same browser (sid-ada) may steer its own browser-tool reply mid-round.
+    harness.during_round.append(
+        harness.send("also check y", 41, context=harness.tools.context("sid-ada"))
+    )
     harness.app.chat_gpt(
         "ada", "lobby", "qwen", tool_context=harness.tools.context("sid-ada")
     )

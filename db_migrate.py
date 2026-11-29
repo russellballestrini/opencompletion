@@ -54,6 +54,37 @@ def _stamp(db):
     return row[0] if row else None
 
 
+def _reserve_backup_path(path, label):
+    """Atomically reserve & create a 0o600 backup path beside `path`."""
+    candidates = [
+        f"{path}.before-{label}.bak",
+        f"{path}.before-{label}.{int(time.time())}.bak",
+    ]
+    for copy in candidates:
+        try:
+            fd = os.open(copy, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+            return copy
+        except FileExistsError:
+            continue
+    stamp = int(time.time())
+    for attempt in range(1, 1000):
+        copy = f"{path}.before-{label}.{stamp}.{attempt}.bak"
+        try:
+            fd = os.open(copy, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+            return copy
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"could not reserve backup path for {path}")
+
+
 def backup_sqlite(db, label):
     """Copy a SQLite file database beside itself before it changes; the
     copy's path, or None for a database that is not a file (in memory,
@@ -64,20 +95,24 @@ def backup_sqlite(db, label):
         return None
     if not os.path.isfile(path):
         return None
-    copy = f"{path}.before-{label}.bak"
-    if os.path.exists(copy):
-        copy = f"{path}.before-{label}.{int(time.time())}.bak"
+    copy = _reserve_backup_path(path, label)
     # sqlite's own backup: a consistent copy even in WAL mode, mid-write.
-    source = sqlite3.connect(path)
     try:
-        target = sqlite3.connect(copy)
+        source = sqlite3.connect(path)
         try:
-            source.backup(target)
+            target = sqlite3.connect(copy)
+            try:
+                source.backup(target)
+            finally:
+                target.close()
         finally:
-            target.close()
-    finally:
-        source.close()
-    os.chmod(copy, 0o600)
+            source.close()
+    except BaseException:
+        try:
+            os.unlink(copy)
+        except OSError:
+            pass
+        raise
     return copy
 
 
@@ -110,7 +145,6 @@ def bring_up_to_date(app):
         if current is None:
             # An old `make init-db` made these tables: which migration
             # they match is a person's call (README, "Upgrading").
-            db.create_all()
             return _did(
                 "unstamped",
                 None,

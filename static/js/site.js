@@ -45,7 +45,7 @@ function closeDrawer() {
 }
 
 document.addEventListener('keydown', event => {
-    if (event.key === 'Escape') closeDrawer();
+    if (event.key === 'Escape' && !document.querySelector('dialog[open]')) closeDrawer();
 });
 
 // Unsent drafts (composer.js: draft:home, draft:room:<name>) belong to
@@ -59,6 +59,7 @@ function forgetDrafts() {
     } catch (error) {
         // Storage is blocked: nothing was kept.
     }
+    window.dispatchEvent(new CustomEvent('draftsforgotten'));
 }
 
 async function signOut() {

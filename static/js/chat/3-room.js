@@ -363,10 +363,25 @@ socket.on("active_users", (data) => {
     updateUserLists(data.active_users, data.inactive_users);
 });
 
+// Auto-grow textarea as user types (attached before keepDraft so a restored
+// multi-line draft sizes the box immediately on its synthetic input event).
+const messageBox = document.getElementById("message");
+messageBox.addEventListener("input", function() {
+    const chat = document.getElementById("chat");
+    const scrolledTo = chat.scrollTop;
+    // Reset height to auto to get the correct scrollHeight
+    this.style.height = 'auto';
+    // Set height to scrollHeight to fit content
+    this.style.height = this.scrollHeight + 'px';
+    // A taller draft never covers our newest message; someone reading
+    // further up stays where they were.
+    if (!keepNewestInView(scrolledTo)) chat.scrollTop = scrolledTo;
+});
+
 // Attach & speak (static/js/composer.js), in our message box.
-const chatTools = composerTools(document.getElementById("message-form"), document.getElementById("message"));
+const chatTools = composerTools(document.getElementById("message-form"), messageBox);
 // This room's unsent words, kept apart from home's & every other room's.
-const chatDraft = keepDraft(document.getElementById("message"), "room:" + room_name);
+const chatDraft = keepDraft(messageBox, "room:" + room_name);
 // Enter or Send again while files upload must not send them twice.
 let uploadingFiles = false;
 // Our model picker while its list loads (set where the list is fetched);
@@ -527,19 +542,6 @@ document.getElementById("message").addEventListener("keydown", function(e) {
     }
 });
 
-// Auto-grow textarea as user types
-document.getElementById("message").addEventListener("input", function() {
-    const chat = document.getElementById("chat");
-    const scrolledTo = chat.scrollTop;
-    // Reset height to auto to get the correct scrollHeight
-    this.style.height = 'auto';
-    // Set height to scrollHeight to fit content
-    this.style.height = this.scrollHeight + 'px';
-    // A taller draft never covers our newest message; someone reading
-    // further up stays where they were.
-    if (!keepNewestInView(scrolledTo)) chat.scrollTop = scrolledTo;
-});
-
 // Socket event for updating the room title
 socket.on("update_room_title", (data) => {
     document.title = data.title; // Update the window's title
@@ -578,19 +580,35 @@ socket.on('update_room_list', function(updatedRoom) {
 });
 
 // Helper function to enable and wire download button
-function enableDownloadButton(messageId, playButton, audioUrl, voice) {
+function enableDownloadButton(messageId, playButton, audioSource, voice) {
     const messageWrapper = playButton.closest('.message-wrapper');
     if (!messageWrapper) return;
 
     const downloadButton = messageWrapper.querySelector('.tts-download-button');
     // Use == instead of === because dataset values are strings, messageId might be number
     if (downloadButton && downloadButton.dataset.messageId == messageId) {
+        if (downloadButton._downloadUrl && downloadButton._downloadUrl !== audioSource) {
+            URL.revokeObjectURL(downloadButton._downloadUrl);
+            downloadButton._downloadUrl = null;
+        }
         downloadButton.style.display = "inline-block";
-        downloadButton.onclick = () => {
-            const link = document.createElement('a');
-            link.href = audioUrl;
-            link.download = `tts-${messageId}-${voice}.${AUDIO_FORMAT.format}`;
-            link.click();
-        };
+        if (typeof Blob !== "undefined" && audioSource instanceof Blob) {
+            downloadButton.onclick = () => {
+                const url = URL.createObjectURL(audioSource);
+                const link = document.createElement('a');
+                link.href = url;
+                link.download = `tts-${messageId}-${voice}.${AUDIO_FORMAT.format}`;
+                link.click();
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
+            };
+        } else {
+            downloadButton._downloadUrl = audioSource;
+            downloadButton.onclick = () => {
+                const link = document.createElement('a');
+                link.href = audioSource;
+                link.download = `tts-${messageId}-${voice}.${AUDIO_FORMAT.format}`;
+                link.click();
+            };
+        }
     }
 }

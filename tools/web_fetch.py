@@ -38,11 +38,32 @@ class PrivateAddressError(aiohttp.ClientConnectionError):
     """A model asked for an address that isn't on the public internet."""
 
 
+_NAT64_NETWORKS = (
+    ipaddress.ip_network("64:ff9b::/96"),
+    ipaddress.ip_network("64:ff9b:1::/48"),
+)
+
+
 def is_public(address):
+    if not isinstance(address, str):
+        return False
     try:
-        return ipaddress.ip_address(address.split("%")[0]).is_global
+        ip = ipaddress.ip_address(address.split("%", 1)[0])
     except ValueError:
         return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif any(ip in net for net in _NAT64_NETWORKS):
+            return False
+    return ip.is_global and not (
+        ip.is_multicast
+        or ip.is_reserved
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_unspecified
+    )
 
 
 class PublicOnlyConnector(aiohttp.TCPConnector):
@@ -112,11 +133,25 @@ async def _fetch(url):
     try:
         html, _links = await fetcher.fetch_webpage(url)
         if not html:
-            return None
+            failure = crawler.get_last_fetch_error()
+            if isinstance(failure, dict) and failure.get("uri") == url:
+                failure = dict(failure)
+            else:
+                failure = None
+            if failure is None:
+                failure = crawler.active_refusal(url)
+            if failure is None:
+                origin = fetcher._robots_origin(url)
+                parser = fetcher.robot_parsers.get(origin)
+                if origin in fetcher.robots_unreachable or (
+                    parser is not None and not parser.can_fetch(fetcher.user_agent, url)
+                ):
+                    failure = fetcher._robots_refusal(url)
+            return None, failure
         return {
             "title": fetcher.extract_title(html),
             "text": fetcher.extract_text_content(html),
-        }
+        }, None
     finally:
         await fetcher.aclose()
 
@@ -173,13 +208,14 @@ def fetch_page(url, max_chars=FETCH_CHARS):
     url = str(url or "").strip()
     if not url.startswith(("http://", "https://")):
         return {"url": url, "error": "only http:// & https:// addresses"}
-    crawler.clear_last_fetch_error()
     try:
-        page = gevent.get_hub().threadpool.spawn(asyncio.run, _fetch(url)).get()
+        page, failure = (
+            gevent.get_hub().threadpool.spawn(asyncio.run, _fetch(url)).get()
+        )
     except Exception as e:  # noqa: BLE001 — a model sees the reason
         return {"url": url, "error": str(e) or e.__class__.__name__}
     if not page:
-        failure = crawler.get_last_fetch_error() or {}
+        failure = failure if isinstance(failure, dict) else {}
         error = _refusal(failure, (urlsplit(url).hostname or "").lower())
         return {
             "url": url,

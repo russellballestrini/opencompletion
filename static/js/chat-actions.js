@@ -22,6 +22,7 @@ function rowRoom(row) {
 
 // Every place on this page showing `room` takes its new title.
 function showRoomTitle(room, title) {
+    if (typeof retitleRecentChat === 'function') retitleRecentChat(room.name, title);
     document.querySelectorAll(`[data-room-name="${CSS.escape(room.name)}"]`).forEach(row => {
         row.dataset.roomTitle = title;
         const name = row.querySelector('.chat-list-name');
@@ -99,23 +100,32 @@ function markRoomRemoving(room, doing) {
 // Our server agreed (`done`: "Deleted"): the rows fold away, or home opens
 // in place of the chat that is gone (its rows stay marked until it does).
 function roomRemoved(room, done) {
+    if (typeof forgetRecentChat === 'function') forgetRecentChat(room.name);
     announceRoomStatus(`${done} “${room.title || room.name}”.`);
     if (isOpenRoom(room)) {
         // tests/functional record the address instead of leaving.
         (window.roomLeftNavigate || (url => { window.location.href = url; }))('/');
         return;
     }
+    const rows = roomRows(room);
+    const finishRemove = () => {
+        rows.forEach(row => row.remove());
+        const yourChats = document.getElementById('your-chats');
+        const yourChatsEmpty = document.getElementById('your-chats-empty');
+        if (yourChats && yourChatsEmpty) yourChatsEmpty.hidden = yourChats.children.length > 0;
+        document.dispatchEvent(new CustomEvent('roomremoved', {detail: {room}}));
+    };
     const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
-    roomRows(room).forEach(row => {
-        if (still) {
-            row.remove();
-            return;
-        }
+    if (still) {
+        finishRemove();
+        return;
+    }
+    rows.forEach(row => {
         row.style.height = `${row.offsetHeight}px`;
         void row.offsetHeight;  // lay that height out, so the fold animates from it
         row.classList.add('room-leaving');
-        setTimeout(() => row.remove(), LEAVE_MS);
     });
+    setTimeout(finishRemove, LEAVE_MS);
 }
 
 // Archive & Delete both: mark at once, ask our server, finish or undo.
@@ -258,6 +268,6 @@ document.addEventListener('click', event => {
 document.addEventListener('keydown', event => {
     if (event.key === 'Escape') closeChatActions(true);
 });
-window.addEventListener('resize', closeChatActions);
-document.addEventListener('scroll', closeChatActions, true);
+window.addEventListener('resize', () => closeChatActions());
+document.addEventListener('scroll', () => closeChatActions(), true);
 

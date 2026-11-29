@@ -1099,6 +1099,8 @@ def test_conditional_navigation_branches(engine):
 
 
 def test_conditional_navigation_no_match_moves_in_order(engine):
+    """FIXED: an unresolved conditional next_section_and_step on a stay-on-step
+    bucket must not advance; it stays and counts an attempt."""
     engine.load(
         one_step("""          incorrect:
             next_section_and_step:
@@ -1109,7 +1111,7 @@ def test_conditional_navigation_no_match_moves_in_order(engine):
     )
     engine.respond("x", "incorrect")
     st = engine.state()
-    assert (st.step_id, st.attempts) == ("q2", 0)
+    assert (st.step_id, st.attempts) == ("q1", 1)
 
 
 def test_invalid_navigation_target_errors(engine):

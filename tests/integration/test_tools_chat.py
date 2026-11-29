@@ -78,7 +78,19 @@ def reply_of(model_name):
     return Message.query.filter_by(username=model_name).one()
 
 
+def _make_room(name):
+    from models import Room, db
+
+    room = Room.query.filter_by(name=name).first()
+    if room is None:
+        room = Room(name=name)
+        db.session.add(room)
+        db.session.commit()
+    return room
+
+
 def test_a_reply_searches_then_answers_with_what_it_found(harness, monkeypatch):
+    _make_room("muppets")
     found = []
 
     def run(context, name, arguments):
@@ -139,6 +151,7 @@ def test_a_reply_searches_then_answers_with_what_it_found(harness, monkeypatch):
 
 
 def test_the_last_round_has_no_tools_so_a_reply_always_answers(harness, monkeypatch):
+    _make_room("muppets")
     monkeypatch.setenv("OPENCOMPLETION_TOOL_ROUNDS", "2")
     monkeypatch.setattr(tools, "run", lambda *a: {"results": []})
     harness.model.scripts = [
@@ -165,6 +178,7 @@ def test_a_model_that_refuses_tools_answers_plainly(harness):
     import httpx
     import openai
 
+    _make_room("muppets")
     refusal = openai.BadRequestError(
         "tools are not supported",
         response=httpx.Response(400, request=httpx.Request("POST", "http://m/")),
@@ -190,6 +204,8 @@ def test_a_400_about_anything_else_never_strips_the_tools(harness):
     import httpx
     import openai
 
+    _make_room("muppets")
+
     def refusal(message):
         return openai.BadRequestError(
             message,
@@ -210,12 +226,14 @@ def test_a_400_about_anything_else_never_strips_the_tools(harness):
 
 
 def test_without_a_tool_context_a_reply_is_offered_nothing(harness):
+    _make_room("muppets")
     harness.model.scripts = [[chunk(content="Hi!")]]
     harness.app.chat_gpt("ada", "muppets", model_name="qwen")
     assert "tools" not in harness.model.asks[0]
 
 
 def test_with_tools_off_a_reply_is_offered_nothing(harness, monkeypatch):
+    _make_room("muppets")
     monkeypatch.setenv("OPENCOMPLETION_WEB_SEARCH", "off")
     monkeypatch.setenv("OPENCOMPLETION_WEB_CRAWL", "off")
     harness.model.scripts = [[chunk(content="Hi!")]]
@@ -229,6 +247,8 @@ def test_with_tools_off_a_reply_is_offered_nothing(harness, monkeypatch):
 
 
 def test_stop_ends_a_reply_between_tool_rounds(harness, monkeypatch):
+    _make_room("muppets")
+
     def run(*args):
         harness.app.stop_requests.add("muppets")
         return {"results": []}
@@ -378,6 +398,7 @@ def test_a_guest_search_round_trips_through_their_browser(test_app, monkeypatch)
 def test_a_reply_keeps_its_tool_lines_for_history_and_forks(
     harness, monkeypatch, test_app
 ):
+    _make_room("muppets")
     monkeypatch.setattr(
         tools,
         "run",
@@ -444,6 +465,7 @@ def test_a_reply_keeps_its_tool_lines_for_history_and_forks(
 
 
 def test_each_tool_line_remembers_where_in_the_text_it_happened(harness, monkeypatch):
+    _make_room("muppets")
     monkeypatch.setattr(tools, "run", lambda *a: {"results": []})
     harness.model.scripts = [
         [chunk(content="Let me look. ")] + search_call("elmo"),
@@ -461,6 +483,7 @@ def test_each_tool_line_remembers_where_in_the_text_it_happened(harness, monkeyp
 
 
 def test_a_reply_that_calls_no_tool_keeps_only_what_it_was_offered(harness):
+    _make_room("muppets")
     harness.model.scripts = [[chunk(content="Hi!")]]
     harness.app.chat_gpt(
         "ada", "muppets", model_name="qwen", tool_context=tools.ToolContext("s")
@@ -469,6 +492,7 @@ def test_a_reply_that_calls_no_tool_keeps_only_what_it_was_offered(harness):
 
 
 def test_a_reply_offered_no_tools_keeps_no_trail(harness):
+    _make_room("muppets")
     harness.model.scripts = [[chunk(content="Hi!")]]
     harness.app.chat_gpt("ada", "muppets", model_name="qwen")
     assert reply_of("qwen").tool_trail is None
@@ -499,6 +523,7 @@ def test_a_signed_in_message_carries_its_email_so_egress_users_get_our_network(
 
 
 def test_a_reply_with_tools_is_told_them_and_never_to_claim_a_run(harness):
+    _make_room("muppets")
     harness.model.scripts = [[chunk(content="Hi!")]]
     harness.app.chat_gpt(
         "ada", "muppets", model_name="qwen", tool_context=tools.ToolContext("s")
@@ -512,6 +537,7 @@ def test_a_reply_with_tools_is_told_them_and_never_to_claim_a_run(harness):
 
 
 def test_a_reply_without_tools_gets_no_tool_note(harness):
+    _make_room("muppets")
     harness.model.scripts = [[chunk(content="Hi!")]]
     harness.app.chat_gpt("ada", "muppets", model_name="qwen")
     assert all(m["role"] != "system" for m in harness.model.asks[0]["messages"])
@@ -585,6 +611,7 @@ def test_a_reply_is_saved_as_it_goes_so_a_refresh_mid_tool_shows_it(
 ):
     from models import Message, db
 
+    _make_room("muppets")
     seen = {}
 
     def run(context, name, arguments):
@@ -620,6 +647,7 @@ def test_a_reply_linking_a_file_that_is_not_there_gets_one_correction_round(
 ):
     """A model invented an /attachments/ link: it is asked once more, with
     its tools, naming the link; the dead link reads as words in the end."""
+    _make_room("plots")
     ghost = "/attachments/0123456789abcdef0123456789abcdef/plot.png"
     harness.model.scripts = [
         [chunk(content=f"Here is the plot: ![plot]({ghost})")],
@@ -680,6 +708,7 @@ def breaks(*pieces):
 
 
 def test_a_stream_that_breaks_mid_reply_carries_on_where_it_stopped(harness):
+    _make_room("geo")
     harness.model.scripts = [
         breaks(chunk(content="The capital of France "), chunk(content="is ")),
         [chunk(content="Paris.")],
@@ -698,6 +727,7 @@ def test_a_stream_that_breaks_mid_reply_carries_on_where_it_stopped(harness):
 
 
 def test_a_stream_that_breaks_before_any_answer_is_asked_again_as_it_was(harness):
+    _make_room("geo")
     harness.model.scripts = [breaks(), [chunk(content="Paris.")]]
 
     harness.app.chat_gpt("ada", "geo", model_name="qwen")
@@ -708,6 +738,7 @@ def test_a_stream_that_breaks_before_any_answer_is_asked_again_as_it_was(harness
 
 
 def test_a_stream_that_keeps_breaking_ends_the_reply_saying_so(harness, monkeypatch):
+    _make_room("geo")
     monkeypatch.setenv("OPENCOMPLETION_STREAM_RETRIES", "1")
     harness.model.scripts = [
         breaks(chunk(content="The capital ")),
@@ -723,6 +754,7 @@ def test_a_stream_that_keeps_breaking_ends_the_reply_saying_so(harness, monkeypa
 
 
 def test_stream_retries_off_keeps_what_came_and_says_why(harness, monkeypatch):
+    _make_room("geo")
     monkeypatch.setenv("OPENCOMPLETION_STREAM_RETRIES", "0")
     harness.model.scripts = [breaks(chunk(content="The capital "))]
 
@@ -742,6 +774,7 @@ def ended(reason):
 def test_a_tool_call_lost_after_a_round_is_asked_for_again(harness, monkeypatch):
     """fox, 2026-11-25: a reply ended on "Let me grab the last few I'm
     missing" with no call: the ask ended to call a tool & none came."""
+    _make_room("muppets")
     monkeypatch.setattr(tools, "run", lambda context, name, arguments: {"results": []})
     harness.model.scripts = [
         search_call("rust recipes"),
@@ -757,6 +790,7 @@ def test_a_tool_call_lost_after_a_round_is_asked_for_again(harness, monkeypatch)
 
 
 def test_an_answer_that_ends_with_stop_is_never_asked_again(harness, monkeypatch):
+    _make_room("muppets")
     monkeypatch.setattr(tools, "run", lambda context, name, arguments: {"results": []})
     harness.model.scripts = [
         search_call("rust recipes"),

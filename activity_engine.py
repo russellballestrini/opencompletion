@@ -183,8 +183,17 @@ def show_until_question(content, state, io, username, feedback_model="MODEL_0"):
     question, go on to the next; with no next step, complete."""
     # Get the user's language preference from metadata
     user_language = state.dict_metadata.get("language", "English")
+    visited = set()
 
     while True:
+        here = (state.section_id, state.step_id)
+        if here in visited:
+            io.notice(
+                f"Error: Activity loop detected at '{state.section_id}:{state.step_id}'."
+            )
+            break
+        visited.add(here)
+
         step = current_step(content, state)
         if not step:
             break
@@ -290,11 +299,22 @@ def answer(content, state, user_response, username, io, default_model="MODEL_0")
 _STAY_ON_STEP_BUCKETS = (
     "partial_understanding",
     "limited_effort",
-    "asking_clarifying_questions",
+    *activity_grading.CLARIFYING_BUCKETS,
     "set_language",
     "off_topic",
     "incorrect",  # Incorrect answers should stay on step and increment attempts
 )
+
+
+def _stay_buckets(step):
+    """Stay-on-step buckets for `step`, including a multiple-choice step's
+    resolved wrong bucket (`mc_incorrect` or fallback last bucket)."""
+    stay = set(_STAY_ON_STEP_BUCKETS)
+    wrong = activity_grading.mc_wrong_bucket(step)
+    if wrong is not None:
+        stay.add(wrong)
+    return stay
+
 
 # Placeholder metadata value filled in with the model's feedback once it exists.
 _LLMS_RESPONSE = "the-llms-response"
@@ -372,72 +392,84 @@ def _answer_question(turn):
         )
     _announce_category(turn, category)
 
-    # Combine user's category with triggered random buckets
-    # User's response is processed FIRST, then random events
-    all_active_buckets = [category] + triggered_random_buckets
-    active_transitions = _active_transitions(step, all_active_buckets)
-
-    # Error only if NO transitions found at all
-    if not active_transitions:
+    # Verify the learner's own category matched a transition before merging
+    # triggered random buckets; otherwise a random event would mask a model
+    # failure or unrecognized category and skip the question.
+    user_transitions = _active_transitions(step, [category])
+    if not user_transitions:
         _notice(
             turn,
             f"Error: Unrecognized category '{category}'. Please try again.",
         )
         return
 
+    # Combine user's category with triggered random buckets
+    # User's response is processed FIRST, then random events
+    active_transitions = user_transitions + _active_transitions(
+        step, triggered_random_buckets
+    )
+
     # Process ALL active transitions in order
     user_language = state.dict_metadata.get("language", "English")
     ran = 0
-    for index, (bucket_name, transition) in enumerate(active_transitions):
-        # Emit separator between buckets (but not for the first one)
-        if index:
-            _notice(
-                turn,
-                f"\n{'='*60}\nProcessing transition for bucket: '{bucket_name}'\n{'='*60}",
-                pause=0.05,
-            )
+    try:
+        for index, (bucket_name, transition) in enumerate(active_transitions):
+            # Emit separator between buckets (but not for the first one)
+            if index:
+                _notice(
+                    turn,
+                    f"\n{'='*60}\nProcessing transition for bucket: '{bucket_name}'\n{'='*60}",
+                    pause=0.05,
+                )
 
-        if not _transition_conditions_met(turn, bucket_name, transition):
-            continue
+            if not _transition_conditions_met(turn, bucket_name, transition):
+                continue
 
-        user_language = _run_transition(turn, bucket_name, transition)
-        ran += 1
+            user_language = _run_transition(turn, bucket_name, transition)
+            ran += 1
 
-    # End of multi-bucket processing loop
+        # End of multi-bucket processing loop
 
-    # Every transition skipped by its metadata_conditions: nothing applied,
-    # so the question is asked again, no attempt counted.
-    if not ran:
-        _ask_question_again(turn, user_language)
+        # Every transition skipped by its metadata_conditions: nothing applied,
+        # so the question is asked again, no attempt counted.
+        if not ran:
+            _ask_question_again(turn, user_language)
+            return
+
+        # This answer counts toward max attempts before we compare, so a max
+        # of 3 means 3 answers, not 4.
+        attempts = state.attempts + (1 if turn.counts_as_attempt else 0)
+        stay_buckets = _stay_buckets(step)
+        resolved_target = (
+            resolve_conditional_navigation(turn.next_target, state.dict_metadata)
+            if turn.next_target
+            else None
+        )
+        # A wrong answer pointed back at its own step is staying, not leaving &
+        # coming back: its attempt counts & max attempts moves it on (as
+        # written, the jump reset attempts to 0, so a learner could never
+        # leave). A loop on purpose (an 8 ball's "ask another") still re-runs.
+        here = f"{turn.section['section_id']}:{turn.step['step_id']}"
+        if category in stay_buckets and resolved_target == here:
+            resolved_target = None
+            turn.next_target = None
+        if (
+            category not in stay_buckets
+            or attempts >= state.max_attempts
+            or resolved_target  # Use resolved navigation from last transition
+        ):
+            _advance(turn, resolved_target)
+        else:
+            # the user response is any bucket other than correct.
+            _count_attempt(turn)
+            # A step's hint for the miss just counted (hints: attempt N shows
+            # after the Nth): never on an answer that moved on or cost nothing.
+            hint = _progressive_hint(turn) if turn.counts_as_attempt else None
+            if hint:
+                _post_hint(turn, hint, user_language)
+            _ask_question_again(turn, user_language)
+    finally:
         _drop_tmp_metadata(turn)
-        return
-
-    # This answer counts toward max attempts before we compare, so a max
-    # of 3 means 3 answers, not 4.
-    attempts = state.attempts + (1 if turn.counts_as_attempt else 0)
-    # A wrong answer pointed back at its own step is staying, not leaving &
-    # coming back: its attempt counts & max attempts moves it on (as
-    # written, the jump reset attempts to 0, so a learner could never
-    # leave). A loop on purpose (an 8 ball's "ask another") still re-runs.
-    if category in _STAY_ON_STEP_BUCKETS and _targets_here(turn):
-        turn.next_target = None
-    if (
-        category not in _STAY_ON_STEP_BUCKETS
-        or attempts >= state.max_attempts
-        or turn.next_target  # Use final navigation from last transition
-    ):
-        _advance(turn)
-    else:
-        # the user response is any bucket other than correct.
-        _count_attempt(turn)
-        # A step's hint for the miss just counted (hints: attempt N shows
-        # after the Nth): never on an answer that moved on or cost nothing.
-        hint = _progressive_hint(turn) if turn.counts_as_attempt else None
-        if hint:
-            _post_hint(turn, hint, user_language)
-        _ask_question_again(turn, user_language)
-
-    _drop_tmp_metadata(turn)
 
 
 # ── categorize ───────────────────────────────────────────────────────
@@ -929,10 +961,10 @@ def _post_hint(turn, hint, user_language):
 # ── advance, ask again & persist ─────────────────────────────────────
 
 
-def _advance(turn):
+def _advance(turn, resolved_target=None):
     """Move to the navigation target (or the next step in order) & run
-    steps until the next question; with no next step, stay put."""
-    next_section, next_step = _next_section_and_step(turn)
+    steps until the next question; with no next step, complete."""
+    next_section, next_step = _next_section_and_step(turn, resolved_target)
     if not next_step:
         # The activity's last question, answered: we're done.
         turn.io.complete(turn.state, turn.username, turn.feedback_model)
@@ -950,30 +982,20 @@ def _advance(turn):
     )
 
 
-def _targets_here(turn):
-    if not turn.next_target:
-        return False
-    resolved = resolve_conditional_navigation(
-        turn.next_target, turn.state.dict_metadata
-    )
-    return resolved == f"{turn.section['section_id']}:{turn.step['step_id']}"
-
-
-def _next_section_and_step(turn):
-    if turn.next_target:
+def _next_section_and_step(turn, resolved_target=None):
+    resolved_navigation = resolved_target
+    if resolved_navigation is None and turn.next_target:
         # Resolve conditional navigation (v2.0)
         resolved_navigation = resolve_conditional_navigation(
             turn.next_target, turn.state.dict_metadata
         )
-        if resolved_navigation:
-            section_id, step_id = resolved_navigation.split(":")
-            next_section = next(
-                s for s in turn.content["sections"] if s["section_id"] == section_id
-            )
-            next_step = next(
-                s for s in next_section["steps"] if s["step_id"] == step_id
-            )
-            return next_section, next_step
+    if resolved_navigation:
+        section_id, step_id = resolved_navigation.split(":", 1)
+        next_section = next(
+            s for s in turn.content["sections"] if s["section_id"] == section_id
+        )
+        next_step = next(s for s in next_section["steps"] if s["step_id"] == step_id)
+        return next_section, next_step
     # No navigation resolved, move to the next step or section
     return get_next_step(turn.content, turn.section["section_id"], turn.step["step_id"])
 

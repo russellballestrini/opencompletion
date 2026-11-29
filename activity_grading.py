@@ -143,21 +143,79 @@ def answer_mode(step):
     return "all" if isinstance(step.get("answer"), list) else "one"
 
 
+_MC_FILLER_WORDS = frozenset(
+    {"option", "options", "choice", "choices", "answer", "answers"}
+)
+_MC_STRIP_CHARS = " .)(:-*_`'\"!?"
+
+
+def _split_choice_texts(said_lower, texts):
+    """Match one or more full choice texts separated by list delimiters."""
+    for sep in (r"[,;/&]+", r"[,;/&]+|\band\b"):
+        parts = [
+            part.strip(_MC_STRIP_CHARS)
+            for part in re.split(sep, said_lower)
+            if part.strip(_MC_STRIP_CHARS)
+        ]
+        if parts and all(part in texts for part in parts):
+            return {texts[part] for part in parts}
+    return None
+
+
 def chosen_ids(step, response):
-    """The choice ids an answer names: ids ("a", "a, c", "b)"), or a
-    choice's whole text ("Carbon dioxide"). Unknown words are dropped."""
+    """The choice ids an answer names: ids ("a", "a, c", "b)", "option b"),
+    or full choice text(s) ("Carbon dioxide"). Prose or negations with
+    unknown words ("not a", "I don't have a clue") return an empty set."""
     choices = choices_for_page(step)["choices"]
     ids = {c["id"].lower(): c["id"] for c in choices}
     texts = {c["text"].strip().lower(): c["id"] for c in choices}
+    texts_stripped = {
+        c["text"].strip().lower().strip(_MC_STRIP_CHARS): c["id"] for c in choices
+    }
     said = str(response or "").strip()
-    if said.lower() in texts:
-        return {texts[said.lower()]}
+    if not said:
+        return set()
+    lowered = said.lower()
+    if lowered in texts:
+        return {texts[lowered]}
+    stripped_said = lowered.strip(_MC_STRIP_CHARS)
+    if stripped_said in texts:
+        return {texts[stripped_said]}
+    if stripped_said in texts_stripped:
+        return {texts_stripped[stripped_said]}
+    by_text = _split_choice_texts(lowered, texts) or _split_choice_texts(
+        lowered, texts_stripped
+    )
+    if by_text:
+        return by_text
     picked = set()
-    for token in re.split(r"[\s,;/&]+|\band\b", said.lower()):
-        token = token.strip(" .)(:-*_`'\"")
+    for raw_token in re.split(r"[\s,;/&]+|\band\b", lowered):
+        if not raw_token:
+            continue
+        if raw_token in ids:
+            picked.add(ids[raw_token])
+            continue
+        token = raw_token.strip(_MC_STRIP_CHARS)
+        if not token:
+            continue
         if token in ids:
             picked.add(ids[token])
+        elif token in _MC_FILLER_WORDS:
+            continue
+        else:
+            return set()
     return picked
+
+
+def mc_wrong_bucket(step):
+    """The bucket a wrong multiple-choice answer lands in, or None for a
+    non-multiple-choice step."""
+    if not is_multiple_choice(step):
+        return None
+    buckets = step.get("buckets") or ["correct", "incorrect"]
+    return step.get(
+        "mc_incorrect", "incorrect" if "incorrect" in buckets else buckets[-1]
+    )
 
 
 def grade_choice(step, response):
@@ -166,9 +224,7 @@ def grade_choice(step, response):
     names no choice, or a wrong set, is incorrect, never an error."""
     buckets = step.get("buckets") or ["correct", "incorrect"]
     right = step.get("mc_correct", buckets[0])
-    wrong = step.get(
-        "mc_incorrect", "incorrect" if "incorrect" in buckets else buckets[-1]
-    )
+    wrong = mc_wrong_bucket(step)
     answer = step.get("answer")
     key = {str(a) for a in (answer if isinstance(answer, list) else [answer])}
     picked = chosen_ids(step, response)

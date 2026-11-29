@@ -312,34 +312,36 @@ clean-all: clean
 .PHONY: test-artifact
 test-artifact:
 	$(eval URL ?= http://127.0.0.1:8080)
-	@echo "=========================================="
-	@echo "Testing Binary Artifact Retrieval"
-	@echo "=========================================="
-	@echo "API: $(URL)"
-	@echo ""
-	@echo "Step 1: Compiling C code and retrieving base64 binary..."
-	@curl -s -X POST $(URL)/execute \
+	@set -e; \
+	TMP_DIR=$$(mktemp -d); \
+	trap 'rm -rf "$$TMP_DIR"' EXIT; \
+	echo "=========================================="; \
+	echo "Testing Binary Artifact Retrieval"; \
+	echo "=========================================="; \
+	echo "API: $(URL)"; \
+	echo ""; \
+	echo "Step 1: Compiling C code and retrieving base64 binary..."; \
+	curl -fsS -X POST "$(URL)/execute" \
 		-H "Content-Type: application/json" \
 		-d '{"language": "c", "code": "#include <stdio.h>\nint main() { printf(\"Hello from artifact!\\n\"); return 0; }", "return_artifact": true}' \
-		| jq -r '.stdout.artifact.data' > /tmp/artifact.b64
-	@echo "✓ Base64 artifact saved to /tmp/artifact.b64"
-	@echo "  Size: $$(wc -c < /tmp/artifact.b64) bytes (base64)"
-	@echo ""
-	@echo "Step 2: Decoding base64 to binary..."
-	@base64 -d /tmp/artifact.b64 > /tmp/artifact_binary
-	@chmod +x /tmp/artifact_binary
-	@echo "✓ Binary decoded to /tmp/artifact_binary"
-	@echo "  Size: $$(wc -c < /tmp/artifact_binary) bytes (ELF binary)"
-	@echo ""
-	@echo "Step 3: Verifying ELF binary..."
-	@file /tmp/artifact_binary
-	@echo ""
-	@echo "Step 4: Executing binary..."
-	@/tmp/artifact_binary
-	@echo ""
-	@echo "✓ Artifact test complete!"
-	@echo ""
-	@echo "Cleanup: rm /tmp/artifact.b64 /tmp/artifact_binary"
+		-o "$$TMP_DIR/response.json"; \
+	jq -er '.stdout.artifact.data' "$$TMP_DIR/response.json" > "$$TMP_DIR/artifact.b64"; \
+	echo "✓ Base64 artifact saved to $$TMP_DIR/artifact.b64"; \
+	echo "  Size: $$(wc -c < "$$TMP_DIR/artifact.b64") bytes (base64)"; \
+	echo ""; \
+	echo "Step 2: Decoding base64 to binary..."; \
+	base64 -d "$$TMP_DIR/artifact.b64" > "$$TMP_DIR/artifact_binary"; \
+	chmod +x "$$TMP_DIR/artifact_binary"; \
+	echo "✓ Binary decoded to $$TMP_DIR/artifact_binary"; \
+	echo "  Size: $$(wc -c < "$$TMP_DIR/artifact_binary") bytes (ELF binary)"; \
+	echo ""; \
+	echo "Step 3: Verifying ELF binary..."; \
+	file "$$TMP_DIR/artifact_binary"; \
+	echo ""; \
+	echo "Step 4: Executing binary..."; \
+	"$$TMP_DIR/artifact_binary"; \
+	echo ""; \
+	echo "✓ Artifact test complete!"
 
 # Smoke test a classifier model (a decision endpoint, see classifier.py):
 # lists each instance's models & asks one sample categorization. The key

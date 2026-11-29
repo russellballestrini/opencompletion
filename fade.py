@@ -22,6 +22,8 @@ No model call: it is cheap, deterministic & runs on every ask. fox,
 
 import json
 
+from sampling import prompt_size
+
 FADED_RESULT = "[faded: {what} result, {n:,} chars; call it again to see it]"
 FADED_TEXT = " …(faded)"
 # A middle message's opening kept at step 2.
@@ -30,8 +32,7 @@ OPENING_CHARS = 400
 
 def tokens(messages, tools, chars_per_token):
     """Our estimate of a prompt's tokens: its messages & schemas as sent."""
-    size = len(json.dumps(messages, ensure_ascii=False))
-    size += len(json.dumps(tools or [], ensure_ascii=False))
+    size = prompt_size(messages, tools)
     return int(size / max(chars_per_token, 1.0))
 
 

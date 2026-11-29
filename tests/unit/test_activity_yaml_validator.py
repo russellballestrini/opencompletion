@@ -554,10 +554,9 @@ sections:
         temp_file = self.create_temp_yaml(empty_else_block)
         try:
             is_valid, errors, warnings = self.validator.validate_file(temp_file)
-            # This should detect the empty else block
-            self.assertTrue(
-                any("'else:' block contains only comments" in error for error in errors)
-            )
+            # compile() detects the empty else block as a syntax error
+            self.assertFalse(is_valid)
+            self.assertTrue(any("Python syntax error" in error for error in errors))
         finally:
             os.unlink(temp_file)
 

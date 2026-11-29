@@ -39,18 +39,53 @@ function protectMath(markdown) {
 }
 
 function restoreMath(html, math) {
-    return html.replace(new RegExp(`${math.key}n(\\d+)x`, "g"), (placeholder, n) => {
-        const span = math.found[Number(n)];
-        try {
-            return katex.renderToString(span.tex, {
-                displayMode: span.display, throwOnError: false, trust: false, strict: "ignore",
-            });
-        } catch (e) {
-            const shown = document.createElement("span");
-            shown.textContent = span.whole;
-            return shown.innerHTML;
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    const re = new RegExp(`${math.key}n(\\d+)x`, "g");
+    const walker = document.createTreeWalker(template.content, NodeFilter.SHOW_TEXT, {
+        acceptNode(node) {
+            if (node.parentElement && node.parentElement.closest("pre, code")) {
+                return NodeFilter.FILTER_REJECT;
+            }
+            re.lastIndex = 0;
+            return re.test(node.nodeValue) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
         }
     });
+    const targets = [];
+    let current;
+    while ((current = walker.nextNode())) targets.push(current);
+    for (const node of targets) {
+        const text = node.nodeValue;
+        const frag = document.createDocumentFragment();
+        re.lastIndex = 0;
+        let last = 0;
+        let match;
+        while ((match = re.exec(text)) !== null) {
+            if (match.index > last) {
+                frag.appendChild(document.createTextNode(text.slice(last, match.index)));
+            }
+            const span = math.found[Number(match[1])];
+            if (!span) {
+                frag.appendChild(document.createTextNode(match[0]));
+            } else {
+                try {
+                    const box = document.createElement("template");
+                    box.innerHTML = katex.renderToString(span.tex, {
+                        displayMode: span.display, throwOnError: false, trust: false, strict: "ignore",
+                    });
+                    frag.appendChild(box.content);
+                } catch (e) {
+                    frag.appendChild(document.createTextNode(span.whole));
+                }
+            }
+            last = re.lastIndex;
+        }
+        if (last < text.length) {
+            frag.appendChild(document.createTextNode(text.slice(last)));
+        }
+        node.parentNode.replaceChild(frag, node);
+    }
+    return template.innerHTML;
 }
 
 // A sender's name as a bold markdown label. Our own name links to /profile;
@@ -218,6 +253,7 @@ function isNoticeId(id) {
 socket.on("chat_message", (data) => {
     // A stored message has actions & ends the suggestions; a notice neither.
     const stored = Boolean(data.id) && !isNoticeId(data.id);
+    if (stored && deletedMessageIds.has(String(data.id))) return;
     if (stored) clearFollowups();
     // Our server refused what we just sent (over a limit): its words go
     // back into our message box, a draft again, to send once the wait is up.
@@ -227,6 +263,7 @@ socket.on("chat_message", (data) => {
     messageWrapper.id = "message-" + data.id;
     // A /btw aside & its answer: shown to the room, kept nowhere (aside.py).
     if (data.aside) messageWrapper.classList.add("is-aside");
+    if (data.username) messageWrapper.dataset.username = data.username;
     if (stored && data.username) markSender(messageWrapper, data.username, data.from_model);
 
     const newMessage = document.createElement("div");
@@ -250,12 +287,16 @@ socket.on("chat_message", (data) => {
     if (stored) addVersionPager(messageWrapper, data.id, data.versions);
     if (stored) stampTime(messageWrapper, data.created_at || Date.now() / 1000);
 
-    // A reply that failed arrives whole under the id it was streaming as:
-    // it takes that reply's place, never a second element with its id.
-    const streamed = stored && document.getElementById(messageWrapper.id);
-    if (streamed && streamed.dataset.streaming) {
-        forgetStream(data.id);
-        streamed.replaceWith(messageWrapper);
+    // If a stored message with this id is already on the page (streaming or
+    // delivered earlier), replace it in place rather than appending a duplicate.
+    if (stored) {
+        const staleDeleted = document.getElementById("deleted-" + data.id);
+        if (staleDeleted) staleDeleted.remove();
+    }
+    const existing = stored && document.getElementById(messageWrapper.id);
+    if (existing) {
+        if (existing.dataset.streaming) forgetStream(data.id);
+        existing.replaceWith(messageWrapper);
     } else {
         document.getElementById("chat").appendChild(messageWrapper);
     }
@@ -396,9 +437,11 @@ function messageButtons(id, content, fromModel) {
 }
 
 // Code blocks in freshly drawn words: highlighted, numbered, with Copy.
-// History truncates long ones; live words never do.
+// History truncates long ones; live words never do. Tool cards dress their
+// own code blocks, so skip anything inside .message-tools.
 function dressCodeBlocks(container, truncate) {
     container.querySelectorAll("pre code").forEach((block) => {
+        if (block.closest(".message-tools")) return;
         const wasTruncated = truncate ? truncateCodeBlock(block) : false;
         hljs.highlightElement(block);
         addLineNumbers(block);
@@ -412,6 +455,7 @@ function drawStoredMessage(data) {
     const messageWrapper = document.createElement("div");
     messageWrapper.className = "message-wrapper";
     messageWrapper.id = "message-" + data.id;
+    if (data.username) messageWrapper.dataset.username = data.username;
     markSender(messageWrapper, data.username, data.from_model);
 
     const newMessage = document.createElement("div");
@@ -445,21 +489,22 @@ function drawStoredMessage(data) {
 // deleted one is restored.
 function showStoredMessage(data) {
     const chat = document.getElementById("chat");
+    deletedMessageIds.delete(String(data.id));
+    const deletedPlaceholder = document.getElementById("deleted-" + data.id);
+    if (deletedPlaceholder) deletedPlaceholder.remove();
     const existing = document.getElementById("message-" + data.id);
+    const existingContent = existing && existing.querySelector(".message-content");
     // Already on our page (we rejoined): it stays, unless it was streaming
-    // when we lost our connection or streams now. Then our server's copy
-    // replaces ours: chunks we missed while away are in it, & a reply that
-    // ended meanwhile gets its whole text & its actions.
-    if (existing && !existing.dataset.streaming && !data.streaming) return;
+    // when we lost our connection, streams now, or its content was edited while away.
+    if (existing && !existing.dataset.streaming && !data.streaming
+        && existingContent && existingContent.dataset.rawMarkdown === data.content) {
+        return;
+    }
 
     forgetStream(data.id);
     const messageWrapper = drawStoredMessage(data);
-    if (existing) {
-        existing.remove();
-        placeById(messageWrapper, data.id);
-    } else {
-        chat.appendChild(messageWrapper);
-    }
+    if (existing) existing.remove();
+    placeById(messageWrapper, data.id);
     dressCodeBlocks(messageWrapper.querySelector(":scope > .message-content"), true);
 
     if (data.streaming) {
@@ -594,6 +639,9 @@ function redrawWords(content, text) {
 const messageBuffers = {};
 // What has arrived for each streaming reply & waits for our next frame.
 const streams = {};
+// Messages deleted or hidden on this page: late chunks / tool events must never
+// resurrect them until restored.
+const deletedMessageIds = new Set();
 
 function streamOf(id) {
     if (!streams[id]) {
@@ -639,6 +687,7 @@ function streamingWrapper(id) {
 // 19 ms apart), our page fell behind its socket until the connection
 // dropped, & the reply ended short (fox, 2026-11-10).
 socket.on("message_chunk", (data) => {
+    if (deletedMessageIds.has(String(data.id))) return;
     // Reasoning channel (delta.reasoning_content): its own block above the
     // answer. With Thinking OFF the server already suppresses reasoning at
     // the model, but if a model ignores the switch and streams anyway,
@@ -858,8 +907,8 @@ function finishReply(messageWrapper, content, stream) {
     if (messageWrapper.querySelector(".button-container")) return;
     const buttonContainer = messageButtons(id, content, true);
     const playButton = Array.from(buttonContainer.querySelectorAll("button")).find(btn => btn.textContent === "Play");
-    // Read aloud from the page: clean text without header
-    const spoken = () => content.textContent || content.innerText || "";
+    // Read aloud using raw markdown fallback if detached; DOM-filtered when mounted
+    const spoken = () => content.dataset.rawMarkdown || "";
     playButton.onclick = () => speakText(spoken(), playButton, id);
     // Before header and content
     messageWrapper.insertBefore(buttonContainer, messageWrapper.firstChild);
@@ -874,6 +923,8 @@ function finishReply(messageWrapper, content, stream) {
 // Take a message off the page & out of our speech queue & cache.
 function removeMessageElement(messageId) {
     const data = {message_id: messageId};
+    forgetStream(messageId);
+    deletedMessageIds.add(String(messageId));
     const messageElement = document.getElementById("message-" + data.message_id);
     if (messageElement) {
         messageElement.remove();
@@ -891,16 +942,21 @@ function removeMessageElement(messageId) {
     // Remove any pending queue entries for this message so the rest play in order.
     ttsQueue = ttsQueue.filter((item) => item.messageId != data.message_id);
 
-    // If it's the message currently playing, stop it and advance the queue.
+    // If it's the message currently fetching or playing in the queue, cancel it
+    // cleanly so its fetch aborts and its promise settles (advancing the queue).
     if (currentQueuedMessageId != null && currentQueuedMessageId == data.message_id) {
-        if (currentQueuedAudio) {
-            currentQueuedAudio.pause();
-            currentQueuedAudio.currentTime = 0;
-            currentQueuedAudio = null;
+        if (typeof cancelQueuedPlayback === "function") {
+            cancelQueuedPlayback();
+        } else {
+            if (currentQueuedAudio) {
+                currentQueuedAudio.pause();
+                currentQueuedAudio.currentTime = 0;
+                currentQueuedAudio = null;
+            }
+            currentQueuedMessageId = null;
+            isPlayingTTS = false;
+            setTimeout(processNextTTS, 10);
         }
-        currentQueuedMessageId = null;
-        isPlayingTTS = false;
-        setTimeout(processNextTTS, 10);
     }
 }
 
@@ -1015,6 +1071,7 @@ socket.on("message_deleted", (data) => {
 
 // Someone restored a deleted message: it returns to its place for everyone.
 socket.on("message_restored", (data) => {
+    deletedMessageIds.delete(String(data.id));
     const chat = document.getElementById("chat");
     const line = document.getElementById("deleted-" + data.id);
     if (line) line.remove();
@@ -1087,6 +1144,17 @@ function applyMessageLinks(wrapper, data) {
     }
 }
 
+function exitEditControls(messageWrapper, messageId, messageContentContainer) {
+    const editButton = messageWrapper && messageWrapper.querySelector(".edit-button");
+    if (editButton) {
+        editButton.textContent = "Edit";
+        editButton.onclick = () => editMessage(messageId, messageContentContainer);
+    }
+    if (messageWrapper) {
+        messageWrapper.querySelectorAll(".save-button, .resend-button").forEach((button) => button.remove());
+    }
+}
+
 socket.on("message_updated", (data) => {
     forgetCachedAudio(data.message_id);
     // Find the existing message wrapper by ID
@@ -1096,11 +1164,16 @@ socket.on("message_updated", (data) => {
         // Find the specific element that contains the message content
         const messageContentContainer = messageWrapper.querySelector(".message-content");
 
-        // Update the message content; its tool lines stay, above the edit
-        // (the text they sat between has changed).
+        // Recover live .message-tools from the container OR from _savedNodes if
+        // this message was in edit mode when the update arrived.
+        const saved = messageContentContainer._savedNodes;
+        delete messageContentContainer._savedNodes;
+        const toolLists = [
+            ...messageContentContainer.querySelectorAll(":scope > .message-tools"),
+            ...(saved ? [...saved.children].filter((el) => el.classList.contains("message-tools")) : []),
+        ];
         // Whose it is stays atop it: inside its content, unless a live
         // reply keeps its name in a header of its own.
-        const toolLists = [...messageContentContainer.querySelectorAll(":scope > .message-tools")];
         const labelled = data.username && !messageWrapper.querySelector(".message-header");
         messageContentContainer.innerHTML = renderMarkdown(
             labelled ? `${senderLabel(data.username)}\n\n${data.content}` : data.content
@@ -1110,24 +1183,30 @@ socket.on("message_updated", (data) => {
         // Update the raw markdown stored in the data attribute
         messageContentContainer.dataset.rawMarkdown = data.content;
 
+        // If this message was in edit mode (our own save or someone else's edit),
+        // cleanly restore the Edit button and remove Save/Resend controls.
+        if (saved || messageWrapper.querySelector(".save-button, .resend-button")) {
+            exitEditControls(messageWrapper, data.message_id, messageContentContainer);
+        }
+
         // Apply syntax highlighting and other functionalities to code blocks within the message
         // Don't truncate edited messages - only truncate on page load (previous_messages)
-        messageContentContainer.querySelectorAll("pre code").forEach((block) => {
-            // A kept tool line's code is dressed already.
-            if (block.closest(".message-tools")) return;
-            hljs.highlightElement(block);
-            addLineNumbers(block);
-            addCopyButtonToCodeBlock(block, false);
-        });
+        dressCodeBlocks(messageContentContainer, false);
     }
 });
 
 
 // Function to enter edit mode
 function editMessage(messageId, messageContentContainer) {
-    // Store the current HTML in a data attribute
-    messageContentContainer.dataset.originalHtml = messageContentContainer.innerHTML;
-    const rawMarkdown = messageContentContainer.dataset.rawMarkdown;
+    if (messageContentContainer._savedNodes) return;
+    // Move live child nodes (preserving event listeners on .message-tools &
+    // code buttons) into a DocumentFragment rather than serializing innerHTML.
+    const saved = document.createDocumentFragment();
+    while (messageContentContainer.firstChild) {
+        saved.appendChild(messageContentContainer.firstChild);
+    }
+    messageContentContainer._savedNodes = saved;
+    const rawMarkdown = messageContentContainer.dataset.rawMarkdown || "";
 
     // Create a textarea for editing
     const textarea = document.createElement("textarea");
@@ -1135,8 +1214,7 @@ function editMessage(messageId, messageContentContainer) {
     textarea.rows = 1;
     textarea.className = "message-edit";
 
-    // Replace the message content with the textarea
-    messageContentContainer.innerHTML = '';
+    // Place the textarea in the message content container
     messageContentContainer.appendChild(textarea);
 
     // Find the message wrapper to access the edit and save buttons
@@ -1227,34 +1305,28 @@ function saveEditedMessage(messageId, textarea, messageContentContainer) {
     // Edited text needs fresh speech
     forgetCachedAudio(messageId);
 
-    // Reset the edit button to its original state
+    // Reset the edit button & remove Save/Resend controls
     const messageWrapper = messageContentContainer.closest('.message-wrapper');
-    const editButton = messageWrapper.querySelector(".edit-button");
-    editButton.textContent = 'Edit';
-    editButton.onclick = () => editMessage(messageId, messageContentContainer, updatedMarkdown);
+    exitEditControls(messageWrapper, messageId, messageContentContainer);
 
     // Reset the play button to its initial state
     const playButton = Array.from(messageWrapper.querySelectorAll("button")).find(btn => btn.textContent === 'Pause' || btn.textContent === 'Play');
     if (playButton) {
         playButton.textContent = 'Play';
-        playButton.onclick = () => speakText(updatedMarkdown, playButton, messageId); // Ensure it uses the updated content
+        playButton.onclick = () => speakText(messageContentContainer.dataset.rawMarkdown || updatedMarkdown, playButton, messageId);
     }
-
-    // Remove the save & resend buttons
-    messageWrapper.querySelectorAll(".save-button, .resend-button").forEach((button) => button.remove());
 }
 
 // Function to cancel the edit and revert changes
 function cancelEdit(messageId, messageContentContainer) {
-    // Restore the original HTML of the message content from the data attribute
-    messageContentContainer.innerHTML = messageContentContainer.dataset.originalHtml;
+    // Restore the preserved live DOM nodes (keeping listeners intact)
+    const saved = messageContentContainer._savedNodes;
+    delete messageContentContainer._savedNodes;
+    if (saved) {
+        messageContentContainer.replaceChildren(saved);
+    }
 
-    // Reset the edit button to its original state
+    // Reset the edit button & remove Save/Resend controls
     const messageWrapper = messageContentContainer.closest('.message-wrapper');
-    const editButton = messageWrapper.querySelector(".edit-button");
-    editButton.textContent = 'Edit';
-    editButton.onclick = () => editMessage(messageId, messageContentContainer, messageContentContainer.dataset.rawMarkdown);
-
-    // Remove the save & resend buttons
-    messageWrapper.querySelectorAll(".save-button, .resend-button").forEach((button) => button.remove());
+    exitEditControls(messageWrapper, messageId, messageContentContainer);
 }

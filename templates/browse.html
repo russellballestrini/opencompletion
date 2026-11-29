@@ -116,6 +116,20 @@
         }
         let show = (options.find(o => o.getAttribute('aria-checked') === 'true') || options[0]).dataset.show;
 
+        function liveCards() {
+            return cards.filter(card => card.isConnected);
+        }
+
+        function updateCounts() {
+            const live = liveCards();
+            options.forEach(option => {
+                const key = option.dataset.show;
+                const badge = option.querySelector('.segmented-count');
+                if (!badge || (!signedIn && key === 'solo')) return;
+                badge.textContent = live.filter(card => (card.dataset.scopes || '').split(' ').includes(key)).length;
+            });
+        }
+
         function apply() {
             const typed = text.value.trim();
             const words = typed.toLowerCase();
@@ -124,7 +138,7 @@
             // the other rooms named or titled like them, never a repeat.
             const others = Boolean(searched) && typed === searched;
             let shown = 0;
-            for (const card of cards) {
+            for (const card of liveCards()) {
                 const inScope = (card.dataset.scopes || '').split(' ').includes(show);
                 const matches = !words || (card.dataset.roomTitle + ' ' + card.dataset.roomName).toLowerCase().includes(words);
                 const above = others && 'found' in card.dataset;
@@ -157,6 +171,10 @@
             apply();
         }));
         text.addEventListener('input', apply);
+        document.addEventListener('roomremoved', () => {
+            updateCounts();
+            apply();
+        });
         apply();
     })();
 </script>
