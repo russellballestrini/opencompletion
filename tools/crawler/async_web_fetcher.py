@@ -3496,6 +3496,10 @@ class AsyncWebFetcher:
                 _set_last_fetch_error({'type': 'unknown', 'details': str(e), 'uri': current_uri})
             logger.error(f"Error fetching {current_uri}: {e}")
             return None, []
+        finally:
+            err = get_last_fetch_error()
+            if isinstance(err, dict) and err.get("uri") and err.get("uri") != uri:
+                _set_last_fetch_error({**err, "requested_uri": uri})
 
     def extract_text_content(self, html: str) -> str:
         """
