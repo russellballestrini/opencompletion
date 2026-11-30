@@ -260,7 +260,7 @@ def test_forget_room_with_held_turn_lock_and_execute_deleted_row(
     ["../other", "svc/1", "svc?x=1", "svc#frag", "svc 1", "", "..", ".", None],
 )
 def test_destroy_rejects_unsafe_service_id(mini_app, room, monkeypatch, bad_id):
-    sandbox = SimpleNamespace(id=999, room_id=room.id, service_id=bad_id)
+    sandbox = SimpleNamespace(id=999, room_id=room.id, name="oc-bad", service_id=bad_id)
 
     called = []
     monkeypatch.setattr(tool_sandbox, "_keys", lambda: ("pub", "sec"))
