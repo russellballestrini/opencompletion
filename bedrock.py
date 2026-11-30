@@ -89,20 +89,35 @@ def client(profile=None):
     return cli
 
 
+def system_prompt(chat_history):
+    """Any `role == "system"` messages in `chat_history`, joined by a blank
+    line for Bedrock's top-level `system` field (empty string when none)."""
+    parts = []
+    for turn in chat_history or []:
+        if not isinstance(turn, dict) or turn.get("role") != "system":
+            continue
+        words = text_of(turn.get("content")).strip()
+        if words:
+            parts.append(words)
+    return "\n\n".join(parts)
+
+
 def request(model_name, chat_history):
+    payload = {
+        "messages": messages(chat_history),
+        "max_tokens": MAX_TOKENS,
+        "temperature": 0,
+        "stop_sequences": ["\n\nHuman:"],
+        "anthropic_version": "bedrock-2023-05-31",
+    }
+    sys_text = system_prompt(chat_history)
+    if sys_text:
+        payload["system"] = sys_text
     return {
         "modelId": model_name,
         "contentType": "application/json",
         "accept": "*/*",
-        "body": json.dumps(
-            {
-                "messages": messages(chat_history),
-                "max_tokens": MAX_TOKENS,
-                "temperature": 0,
-                "stop_sequences": ["\n\nHuman:"],
-                "anthropic_version": "bedrock-2023-05-31",
-            }
-        ).encode(),
+        "body": json.dumps(payload).encode(),
     }
 
 

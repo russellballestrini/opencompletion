@@ -1156,6 +1156,7 @@ routes.register(
     ),
     model_map_status=lambda: model_map_status(),
     refresh_stale_model_map=lambda: refresh_stale_model_map(),
+    base_guidance=tools.GUIDANCE,
 )
 
 
@@ -1372,6 +1373,8 @@ def chat(room_name):
         og_title=og_title,
         og_description=og_description,
         og_image=og_image,
+        base_guidance=tools.GUIDANCE,
+        may_retitle_room=may_retitle,
     )
 
 
@@ -1750,11 +1753,16 @@ def next_reply_size(room):
     if not learned:
         return {}
     window, per_token = learned
+    is_bare = bare_model(model)
     room_id, history = reply_history(
-        room.name, model, bare=bare_model(model), probe=False, fetch_external=False
+        room.name, model, bare=is_bare, probe=False, fetch_external=False
     )
     if room_id is None:
         return {}
+    if not is_bare:
+        brief = room_brief_message(room.instructions)
+        if brief is not None:
+            history.insert(0, brief)
     budget = _fade_budget(window)
     if budget is None:
         budget = window
@@ -1836,6 +1844,53 @@ def in_an_activity(room):
     return ActivityState.query.filter_by(room_id=room.id).first() is not None
 
 
+# Maximum distinct models a single multi-model compare message may invoke.
+MAX_COMPARE_MODELS = 3
+
+
+def _normalize_requested_models(data):
+    """Normalize `models` (compare list, capped at MAX_COMPARE_MODELS) or
+    single `model` from a message payload into a non-empty list of distinct
+    model names (or `["None"]` for people-only)."""
+    if not isinstance(data, dict):
+        return ["None"]
+    raw_models = data.get("models")
+    if isinstance(raw_models, list) and raw_models:
+        picked = []
+        for item in raw_models:
+            if not isinstance(item, str):
+                continue
+            name = item.strip()
+            if not name or name == "None" or name in picked:
+                continue
+            picked.append(name)
+            if len(picked) >= MAX_COMPARE_MODELS:
+                break
+        if picked:
+            return picked
+    model = data.get("model", "None")
+    if not isinstance(model, str):
+        return ["None"]
+    name = model.strip()
+    return [name] if name else ["None"]
+
+
+def _is_configured_model(model):
+    """True when `model` is a configured chat, Bedrock, or image model."""
+    if not isinstance(model, str):
+        return False
+    name = model.strip()
+    if not name or name == "None":
+        return False
+    if name in MODEL_CLIENT_MAP or bedrock.allowed(name):
+        return True
+    if is_image_model(name) and (
+        endpoints_for_model(name) or get_client_for_model(name) is not None
+    ):
+        return True
+    return False
+
+
 def spends_a_model_call(room, models):
     """True when a message to `room` is one our message limit counts: a
     model is picked to answer it. People talking to people (model "None")
@@ -1843,6 +1898,8 @@ def spends_a_model_call(room, models):
     against ACTIVITY_THROTTLE instead (handle_message)."""
     if room is not None and in_an_activity(room):
         return False
+    if isinstance(models, str):
+        models = [models]
     return any(
         model not in (None, "None")
         and not (isinstance(model, str) and not model.strip())
@@ -1886,9 +1943,11 @@ def message_limit_error(room, message, models, is_aside=False):
     if room is not None and in_an_activity(room):
         over = over_limit(ACTIVITY_THROTTLE, "activity answers")
         return over[0] if over else None
+    if isinstance(models, str):
+        models = [models]
     asked = list(
         dict.fromkeys(
-            m
+            m.strip() if isinstance(m, str) else m
             for m in models
             if m not in (None, "None") and not (isinstance(m, str) and not m.strip())
         )
@@ -1900,11 +1959,12 @@ def message_limit_error(room, message, models, is_aside=False):
     return None
 
 
-def over_a_message_limit(room, message, model, is_aside):
+def over_a_message_limit(room, message, models, is_aside):
     """Count this message against the limit it spends from; True when it
     is refused (its sender was told). A slash command in an activity's
     room is a command, never an answer."""
-    err = message_limit_error(room, message, [model], is_aside=is_aside)
+    model_list = list(models) if isinstance(models, (list, tuple, set)) else [models]
+    err = message_limit_error(room, message, model_list, is_aside=is_aside)
     if not err:
         return False
     emit(
@@ -1930,11 +1990,7 @@ def handle_message(data):
     message = raw_message.strip()
     if not message:
         return
-    model = data.get("model", "None")
-    if model is not None and not isinstance(model, str):
-        model = "None"
-    elif isinstance(model, str) and not model.strip():
-        model = "None"
+    models = _normalize_requested_models(data)
     existing = Room.query.filter_by(name=room_name).first()
     if existing is None and not valid_room_name(room_name):
         return
@@ -1943,11 +1999,11 @@ def handle_message(data):
         return
     username = resolve_username(data.get("username"))
     is_aside = bool(re.match(r"/btw(\s|$)", message))
-    if over_a_message_limit(existing, message, model, is_aside):
+    if over_a_message_limit(existing, message, models, is_aside):
         return  # neither stored nor dispatched
     if is_aside:
         # An aside is never stored: no reply reads it (aside.py).
-        ask_aside(room_name, username, message, model)
+        ask_aside(room_name, username, message, models[0])
         return
     if existing is None and new_room_refused():
         return
@@ -2003,13 +2059,122 @@ def handle_message(data):
         room,
         username,
         message,
-        [model],
+        models,
         data.get("enable_thinking", True),
         tool_context=tools.context(request.sid, user, bare=data.get("bare") is True),
         message_id=new_message.id,
         is_owner=auth.may_remove(room, user),
         can_retitle=may_retitle(room, user),
     )
+
+
+@socketio.on("ask_another_model")
+def handle_ask_another_model(data):
+    """Ask a different model to reply to the room's current conversation
+    without storing a duplicate user message."""
+    if not isinstance(data, dict):
+        return
+    room_name = data.get("room_name")
+    raw_model = data.get("model")
+    if not isinstance(room_name, str) or not room_name.strip():
+        emit("message_refused", {"error": "Missing room name."}, room=request.sid)
+        return
+    room_name = room_name.strip()
+    model = raw_model.strip() if isinstance(raw_model, str) else ""
+    if not model or model == "None":
+        emit("message_refused", {"error": "Pick a model to ask."}, room=request.sid)
+        return
+
+    user = auth.get_current_user()
+    room = Room.query.filter_by(name=room_name).first()
+    if room is None or room_access_denied(room, user):
+        emit("message_refused", {"error": "Cannot access this room."}, room=request.sid)
+        return
+
+    if in_an_activity(room):
+        emit(
+            "message_refused",
+            {"error": "Cannot ask another model while an activity is running."},
+            room=request.sid,
+        )
+        return
+
+    if not _is_configured_model(model):
+        emit(
+            "message_refused",
+            {"error": f"Model {model} is not configured on this server."},
+            room=request.sid,
+        )
+        return
+
+    if _inflight_replies.get((room_name, model), 0) > 0:
+        emit(
+            "message_refused",
+            {"error": f"{model} is already replying in this room."},
+            room=request.sid,
+        )
+        return
+
+    if Message.visible(room.id).first() is None:
+        emit(
+            "message_refused",
+            {"error": "There are no messages in this room yet."},
+            room=request.sid,
+        )
+        return
+
+    image_prompt = None
+    if is_image_model(model) and not bedrock.allowed(model):
+        for msg in Message.visible(room.id).order_by(Message.id.desc()).limit(50).all():
+            if not is_system_user(msg.username) and (msg.content or "").strip():
+                image_prompt = msg.content.strip()
+                break
+        if not image_prompt:
+            emit(
+                "message_refused",
+                {"error": "No user prompt found in this room for image generation."},
+                room=request.sid,
+            )
+            return
+
+    limit_err = message_limit_error(room, "", [model], is_aside=False)
+    if limit_err:
+        emit("message_refused", {"error": limit_err}, room=request.sid)
+        return
+
+    joined = UserSession.query.filter_by(
+        session_id=request.sid, room_id=room.id
+    ).first()
+    username = (
+        joined.username
+        if joined and joined.username
+        else resolve_username(data.get("username"))
+    )
+    enable_thinking = bool(data.get("enable_thinking", True))
+    bare = data.get("bare") is True
+    tool_context = tools.context(request.sid, user, bare=bare)
+
+    emit(
+        "chat_message",
+        {
+            "id": notice_id("processing"),
+            "content": "<span id='processing'>Processing...</span>",
+        },
+        room=room.name,
+    )
+    if is_image_model(model) and not bedrock.allowed(model):
+        gevent.spawn(generate_image, room_name, image_prompt, username, model)
+    elif bedrock.allowed(model):
+        _spawn_reply(chat_claude, username, room_name, model_name=model, bare=bare)
+    else:
+        _spawn_reply(
+            chat_gpt,
+            username,
+            room_name,
+            model_name=model,
+            enable_thinking=enable_thinking,
+            tool_context=tool_context,
+        )
 
 
 def dispatch_message(
@@ -2111,11 +2276,14 @@ def dispatch_message(
         )
         return
 
+    bare = bool(tool_context and tool_context.bare)
+    seen_models = set()
     for model in models:
-        if isinstance(model, str) and not model.strip():
-            model = "None"
-        if model in (None, "None"):
+        if isinstance(model, str):
+            model = model.strip() or "None"
+        if model in (None, "None") or model in seen_models:
             continue
+        seen_models.add(model)
         if steer_running_reply(
             room_name, model, message_id, message, username, tool_context
         ):
@@ -2165,7 +2333,7 @@ def dispatch_message(
         # elif: a Claude model once also fell through to chat_gpt, so two
         # replies streamed for one message.
         if bedrock.allowed(model):
-            _spawn_reply(chat_claude, username, room_name, model_name=model)
+            _spawn_reply(chat_claude, username, room_name, model_name=model, bare=bare)
         else:
             # Every other chat model answers through an OpenAI-compatible client
             _spawn_reply(
@@ -2578,6 +2746,7 @@ def _drain_pending_after_reply(key, stopped):
         room=room_name,
     )
     if bedrock.allowed(model):
+        bare = bool(last["tool_context"] and last["tool_context"].bare)
         if room_name in stop_requests:
             gevent.spawn(
                 reply_once_stop_clears,
@@ -2585,9 +2754,12 @@ def _drain_pending_after_reply(key, stopped):
                 last["username"],
                 room_name,
                 model_name=model,
+                bare=bare,
             )
         else:
-            _spawn_reply(chat_claude, last["username"], room_name, model_name=model)
+            _spawn_reply(
+                chat_claude, last["username"], room_name, model_name=model, bare=bare
+            )
     else:
         if room_name in stop_requests:
             gevent.spawn(
@@ -2967,10 +3139,7 @@ def handle_edit_and_resend(data):
         )
         return
 
-    picked_model = data.get("model")
-    if not isinstance(picked_model, str) or not picked_model.strip():
-        picked_model = "None"
-    models = models_that_answered(message) or [picked_model]
+    models = models_that_answered(message) or _normalize_requested_models(data)
     limit_err = message_limit_error(room, content, models, is_aside=False)
     if limit_err:
         emit("edit_resend_refused", {"error": limit_err}, room=request.sid)
@@ -3216,6 +3385,50 @@ def _strip_tool_turns(messages):
     return cleaned
 
 
+def room_brief_message(instructions):
+    """System message for a room's optional shared instructions ("Room Brief"),
+    or None when empty. Intentionally does not match tools.is_guidance() so
+    _strip_tool_turns() preserves the Room Brief if a server refuses tools."""
+    if not isinstance(instructions, str):
+        return None
+    text = instructions.strip()
+    if not text:
+        return None
+    return {
+        "role": "system",
+        "content": f"Room brief (shared instructions for this room):\n{text}",
+    }
+
+
+def _merge_leading_system_messages(messages):
+    """Merge 2+ consecutive leading `role == 'system'` messages into a single
+    leading system message joined by '\\n\\n' right before sending. Keeps
+    0/1 leading system messages untouched and keeps OpenAI-compatible servers
+    (llama.cpp, vLLM) that require a single leading system turn working while
+    preserving separate turns in `kwargs['messages']` for `_strip_tool_turns`."""
+    if not isinstance(messages, list) or len(messages) < 2:
+        return messages
+    sys_end = 0
+    while (
+        sys_end < len(messages)
+        and isinstance(messages[sys_end], dict)
+        and messages[sys_end].get("role") == "system"
+    ):
+        sys_end += 1
+    if sys_end < 2:
+        return messages
+    parts = [
+        str(m.get("content") or "").strip()
+        for m in messages[:sys_end]
+        if str(m.get("content") or "").strip()
+    ]
+    if not parts:
+        return messages[sys_end:]
+    return [{"role": "system", "content": "\n\n".join(parts)}] + list(
+        messages[sys_end:]
+    )
+
+
 def open_completion(client, kwargs, skip_thinking=False, refusals=None, sent=None):
     """Start a streamed chat completion, forgiving the asks a server may
     refuse with a 400: an unknown `top_k` (dropped), a max_tokens past what
@@ -3231,12 +3444,17 @@ def open_completion(client, kwargs, skip_thinking=False, refusals=None, sent=Non
     faded = fade_to_fit(kwargs)
     fit_max_tokens(kwargs)
     for _ in range(16):
+        send_kwargs = dict(kwargs)
+        if "messages" in send_kwargs:
+            send_kwargs["messages"] = _merge_leading_system_messages(
+                send_kwargs["messages"]
+            )
         try:
             if sent is not None:
-                sent.update(max_tokens=kwargs.get("max_tokens"), faded=faded)
+                sent.update(max_tokens=send_kwargs.get("max_tokens"), faded=faded)
             if skip_thinking:
-                return create_completion_skip_thinking(client, **kwargs)
-            return client.chat.completions.create(**kwargs)
+                return create_completion_skip_thinking(client, **send_kwargs)
+            return client.chat.completions.create(**send_kwargs)
         except openai.BadRequestError as e:
             text = str(e).lower()
             extra = dict(kwargs.get("extra_body") or {})
@@ -3286,9 +3504,14 @@ def open_completion(client, kwargs, skip_thinking=False, refusals=None, sent=Non
                     refusals.append(str(e)[:200])
                 continue
             raise
+    send_kwargs = dict(kwargs)
+    if "messages" in send_kwargs:
+        send_kwargs["messages"] = _merge_leading_system_messages(
+            send_kwargs["messages"]
+        )
     if skip_thinking:
-        return create_completion_skip_thinking(client, **kwargs)
-    return client.chat.completions.create(**kwargs)
+        return create_completion_skip_thinking(client, **send_kwargs)
+    return client.chat.completions.create(**send_kwargs)
 
 
 def newest_image_id(last_messages, room_id):
@@ -3668,8 +3891,19 @@ class ReplyStream:
             cancellation_requests.get(self.msg_id)
         )
 
+    def _room_instructions(self):
+        """Read this room's optional Room Brief instructions, best effort."""
+        if not isinstance(self.room_id, int):
+            return None
+        try:
+            with app.app_context():
+                room = db.session.get(Room, self.room_id)
+                return room.instructions if room is not None else None
+        except Exception:  # noqa: BLE001 — unit tests may run without DB tables
+            return None
+
     def prepare(self, tool_context, resume):
-        """The first ask's arguments, with the tools this reply may call."""
+        """The first ask's arguments, with the Room Brief & tools this reply may call."""
         model_name = self.model_name
         self.create_kwargs = {
             "model": model_name,
@@ -3708,9 +3942,13 @@ class ReplyStream:
             )
         self.tool_context = tool_context
         # A bare reply (chat's Bare toggle, or bare_model) reads the
-        # conversation alone.
+        # conversation alone: no tools, no tool guidance, no Room Brief.
         self.bare = bool(tool_context and tool_context.bare) or bare_model(model_name)
         self.tool_schemas = [] if self.bare else tools.schemas(tool_context)
+        if not self.bare:
+            brief = room_brief_message(self._room_instructions())
+            if brief is not None:
+                self.chat_history.insert(0, brief)
         if self.tool_schemas:
             self._offer_tools(resume)
         # The calls the model streams in its current ask, when it may call any.
@@ -3729,9 +3967,13 @@ class ReplyStream:
                 f"for {self.username}"
             )
         # Asked for a tool by name: the first ask must call it.
-        named = tools.named_tool(
-            self.tool_context, chat_history[-1]["content"] if chat_history else None
+        last_turn = chat_history[-1] if chat_history else None
+        last_content = (
+            last_turn.get("content")
+            if isinstance(last_turn, dict) and last_turn.get("role") != "system"
+            else None
         )
+        named = tools.named_tool(self.tool_context, last_content)
         if named:
             self.create_kwargs["tool_choice"] = {
                 "type": "function",
@@ -3826,6 +4068,11 @@ class ReplyStream:
                 new_message.resume_state = None
                 new_message.count_tokens(fresh=True)
                 db.session.add(new_message)
+                if isinstance(self.room_id, int):
+                    room = db.session.get(Room, self.room_id)
+                    if room is not None:
+                        room.updated_at = int(time.time())
+                        db.session.add(room)
                 db.session.commit()
                 chain.append(
                     self.room_id,
@@ -4339,6 +4586,11 @@ class ReplyStream:
                 new_message.resume_state = None
                 new_message.count_tokens(fresh=True)
                 db.session.add(new_message)
+                if isinstance(self.room_id, int):
+                    room = db.session.get(Room, self.room_id)
+                    if room is not None:
+                        room.updated_at = int(time.time())
+                        db.session.add(room)
                 db.session.commit()
                 chain.append(
                     self.room_id,
@@ -4455,7 +4707,10 @@ def chat_gpt(
 
 
 def chat_claude(
-    username, room_name, model_name="anthropic.claude-3-sonnet-20240229-v1:0"
+    username,
+    room_name,
+    model_name="anthropic.claude-3-sonnet-20240229-v1:0",
+    bare=False,
 ):
     """Stream an AWS Bedrock Claude model's reply into the room
     (bedrock.py asks & yields its words). chat_gpt's own history, Message
@@ -4471,6 +4726,16 @@ def chat_claude(
     )
     if room_id is None:
         return None
+    is_bare = bool(bare) or bare_model(model_name)
+    if not is_bare and isinstance(room_id, int):
+        try:
+            with app.app_context():
+                room = db.session.get(Room, room_id)
+                brief = room_brief_message(room.instructions if room else None)
+        except Exception:  # noqa: BLE001
+            brief = None
+        if brief is not None:
+            chat_history.insert(0, brief)
     started = start_reply_message(model_name, room_id)
     if started is None:
         return None
@@ -4485,6 +4750,7 @@ def chat_claude(
         None,
         chat_history,
     )
+    reply.bare = is_bare
     reply.steerable = False
     live_replies[reply.msg_id] = reply
     _drain_pending_to_reply(reply, seen_ids)
@@ -4957,6 +5223,8 @@ def generate_image(room_name, message, username, model):
                 content += "\n\n" + html.escape(revised_prompt)
         new_message = Message(username=model, content=content, room_id=room.id)
         db.session.add(new_message)
+        room.updated_at = int(time.time())
+        db.session.add(room)
         db.session.commit()
         chain.append(
             room.id,

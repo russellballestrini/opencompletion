@@ -82,6 +82,9 @@ document.addEventListener('DOMContentLoaded', (event) => {
     updateThinkingDisplay();
     updateBareDisplay();
     updateDoneChimeDisplay();
+    updateCompareButtonDisplay();
+    initRoomBrief();
+    initShareControls();
 
     // Check for vision model availability (enables image hover descriptions)
     initVisionCapability();
@@ -105,6 +108,7 @@ document.addEventListener('DOMContentLoaded', (event) => {
         const validOptions = Array.from(modelSelectDesktop.options).map(o => o.value);
         const modelToSelect = validOptions.includes(storedModel) ? storedModel : "None";
         modelSelectDesktop.value = modelToSelect;
+        renderCompareBar();
     }
 
     // Memoization with localStorage (1-minute cache)
@@ -429,14 +433,19 @@ async function sendMessage() {
     }
 
     if (messageToSend !== "") {  // Ensure we're not sending empty messages
-        socket.emit("chat_message", {
+        const payload = {
             "username": username,
             "message": messageToSend,
             "model": model,  // Pass model as a separate attribute
             "room_name": room_name,
             "enable_thinking": enableThinking,  // false => ask model to skip chain-of-thought
             "bare": bareReplies  // true => the conversation alone, no tools
-        });
+        };
+        if (compareModels.length >= 2) {
+            payload.models = compareModels.slice(0, 3);
+            payload.model = payload.models[0];
+        }
+        socket.emit("chat_message", payload);
         chatDraft.clear();
         messageTextarea.value = "";
         // Reset textarea height after sending
@@ -462,14 +471,19 @@ async function sendQuickMessage(text) {
             return;
         }
     }
-    socket.emit("chat_message", {
+    const payload = {
         "username": username,
         "message": messageToSend,
         "model": model,
         "room_name": room_name,
         "enable_thinking": enableThinking,
         "bare": bareReplies
-    });
+    };
+    if (compareModels.length >= 2) {
+        payload.models = compareModels.slice(0, 3);
+        payload.model = payload.models[0];
+    }
+    socket.emit("chat_message", payload);
 }
 
 // Our Stop button shows while a reply streams in this room (the server
@@ -644,3 +658,384 @@ function enableDownloadButton(messageId, playButton, audioSource, voice) {
         }
     }
 }
+
+// =========================================================================
+// Multi-Model Compare: pick up to 3 models to answer the same prompt
+// =========================================================================
+
+function availableCompareModels() {
+    const select = document.getElementById('model-select');
+    if (!select) return [];
+    return Array.from(select.options)
+        .filter((opt) => !opt.disabled && opt.value && opt.value !== 'None')
+        .map((opt) => opt.value);
+}
+
+function updateCompareButtonDisplay() {
+    const btn = document.getElementById('compare-btn');
+    if (!btn) return;
+    const active = comparePickerOpen || compareModels.length >= 2;
+    btn.dataset.on = String(active);
+    if (compareModels.length >= 2) {
+        btn.textContent = `Comparing ${compareModels.length} models`;
+    } else if (comparePickerOpen) {
+        btn.textContent = 'Close compare';
+    } else {
+        btn.textContent = 'Compare models';
+    }
+}
+
+function renderCompareBar() {
+    const bar = document.getElementById('compare-models-bar');
+    if (!bar) return;
+    const available = availableCompareModels();
+    if (available.length > 0) {
+        compareModels = compareModels.filter((m) => available.includes(m)).slice(0, 3);
+    }
+    if (!comparePickerOpen) {
+        bar.hidden = true;
+        bar.textContent = '';
+        updateCompareButtonDisplay();
+        return;
+    }
+
+    bar.hidden = false;
+    bar.textContent = '';
+
+    const head = document.createElement('div');
+    head.className = 'compare-models-head';
+
+    const label = document.createElement('span');
+    label.className = 'compare-models-label';
+    label.textContent = compareModels.length >= 2
+        ? `Compare (${compareModels.length}/3): ${compareModels.join(' · ')}`
+        : `Compare models (${compareModels.length}/3) — pick 2 or 3`;
+    head.appendChild(label);
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'compare-models-close';
+    closeBtn.setAttribute('aria-label', 'Close compare models');
+    closeBtn.title = 'Close compare models';
+    closeBtn.textContent = '×';
+    closeBtn.addEventListener('click', () => {
+        comparePickerOpen = false;
+        compareModels = [];
+        renderCompareBar();
+    });
+    head.appendChild(closeBtn);
+    bar.appendChild(head);
+
+    const list = document.createElement('div');
+    list.className = 'compare-models-list';
+    list.setAttribute('role', 'group');
+    list.setAttribute('aria-label', 'Models to compare');
+
+    if (available.length === 0) {
+        const empty = document.createElement('span');
+        empty.className = 'form-hint';
+        empty.textContent = 'Models are still loading…';
+        list.appendChild(empty);
+    } else {
+        available.forEach((modelId) => {
+            const selected = compareModels.includes(modelId);
+            const pill = document.createElement('button');
+            pill.type = 'button';
+            pill.className = 'compare-model-pill';
+            pill.setAttribute('aria-pressed', String(selected));
+            pill.textContent = modelId;
+            pill.addEventListener('click', () => {
+                const idx = compareModels.indexOf(modelId);
+                if (idx >= 0) {
+                    compareModels.splice(idx, 1);
+                } else if (compareModels.length >= 3) {
+                    toast('Compare up to 3 models at a time.');
+                    return;
+                } else {
+                    compareModels.push(modelId);
+                }
+                renderCompareBar();
+            });
+            list.appendChild(pill);
+        });
+    }
+    bar.appendChild(list);
+    updateCompareButtonDisplay();
+    keepNewestInView();
+}
+
+function toggleComparePicker() {
+    comparePickerOpen = !comparePickerOpen;
+    if (!comparePickerOpen) {
+        compareModels = [];
+    } else if (compareModels.length === 0) {
+        const current = document.getElementById('model-select')?.value;
+        if (current && current !== 'None' && availableCompareModels().includes(current)) {
+            compareModels = [current];
+        }
+    }
+    renderCompareBar();
+    if (comparePickerOpen && window.innerWidth <= 768 && typeof closeDrawer === 'function') {
+        closeDrawer();
+    }
+}
+
+window.toggleComparePicker = toggleComparePicker;
+window.renderCompareBar = renderCompareBar;
+
+// =========================================================================
+// Room Brief: per-room custom instructions shared with everyone in the room
+// =========================================================================
+
+function syncRoomBriefUI(text) {
+    roomBriefText = String(text || '');
+    const input = document.getElementById('room-brief-input');
+    if (input && input.value !== roomBriefText) {
+        input.value = roomBriefText;
+    }
+    const pill = document.getElementById('room-brief-pill');
+    if (pill) {
+        pill.hidden = !roomBriefText.trim();
+    }
+}
+
+function initRoomBrief() {
+    const guidanceEl = document.getElementById('room-base-guidance');
+    const guidanceText = (window.CHAT_CONFIG && window.CHAT_CONFIG.baseGuidance) || '';
+    if (guidanceEl) {
+        if (guidanceText) {
+            guidanceEl.textContent = guidanceText;
+        } else {
+            const fold = guidanceEl.closest('details');
+            if (fold) fold.hidden = true;
+        }
+    }
+    syncRoomBriefUI(roomBriefText);
+    const canEdit = Boolean(window.CHAT_CONFIG && window.CHAT_CONFIG.canEditBrief);
+    const input = document.getElementById('room-brief-input');
+    const actions = document.getElementById('room-brief-actions');
+    if (input) input.disabled = !canEdit;
+    if (actions) actions.hidden = !canEdit;
+}
+
+async function saveRoomBrief() {
+    if (!window.CHAT_CONFIG || !CHAT_CONFIG.roomId || !CHAT_CONFIG.canEditBrief) return;
+    const input = document.getElementById('room-brief-input');
+    const saveBtn = document.getElementById('room-brief-save-btn');
+    const clearBtn = document.getElementById('room-brief-clear-btn');
+    if (!input) return;
+    const instructions = input.value;
+    if (saveBtn) saveBtn.disabled = true;
+    if (clearBtn) clearBtn.disabled = true;
+    try {
+        const response = await fetch(`/api/rooms/${CHAT_CONFIG.roomId}/instructions`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ instructions }),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            toast(data.error || 'Could not save room brief.', { error: true });
+            return;
+        }
+        const saved = data.instructions !== undefined ? data.instructions : instructions;
+        syncRoomBriefUI(saved);
+        toast(roomBriefText.trim() ? 'Room brief saved' : 'Room brief cleared');
+    } catch (error) {
+        toast('Could not save room brief. Please try again.', { error: true });
+    } finally {
+        if (saveBtn) saveBtn.disabled = false;
+        if (clearBtn) clearBtn.disabled = false;
+    }
+}
+
+async function clearRoomBrief() {
+    if (!window.CHAT_CONFIG || !CHAT_CONFIG.roomId || !CHAT_CONFIG.canEditBrief) return;
+    const input = document.getElementById('room-brief-input');
+    if (!input) return;
+    if (!input.value.trim() && !roomBriefText.trim()) return;
+    input.value = '';
+    await saveRoomBrief();
+}
+
+function openBriefEditor() {
+    if (window.innerWidth <= 768 && typeof openDrawer === 'function') {
+        openDrawer('controls');
+    }
+    const details = document.getElementById('room-brief-details');
+    if (details) details.open = true;
+    const section = document.getElementById('room-brief-section');
+    if (section) section.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    const input = document.getElementById('room-brief-input');
+    if (input && !input.disabled) input.focus();
+}
+
+socket.on('room_instructions_updated', (data) => {
+    if (!data) return;
+    if (data.room_name && data.room_name !== room_name) return;
+    syncRoomBriefUI(data.instructions || '');
+});
+
+window.saveRoomBrief = saveRoomBrief;
+window.clearRoomBrief = clearRoomBrief;
+window.openBriefEditor = openBriefEditor;
+
+// =========================================================================
+// Read-Only Share Link: create, copy, rotate, and revoke unlisted links
+// =========================================================================
+
+function shareUrlFromToken(tokenOrUrl) {
+    if (!tokenOrUrl) return '';
+    const text = String(tokenOrUrl);
+    if (/^https?:\/\//i.test(text)) return text;
+    if (text.startsWith('/')) return window.location.origin + text;
+    return `${window.location.origin}/s/${encodeURIComponent(text)}`;
+}
+
+function renderShareControls(token, serverUrl) {
+    roomShareToken = token || null;
+    const empty = document.getElementById('room-share-empty');
+    const active = document.getElementById('room-share-active');
+    const urlInput = document.getElementById('room-share-url');
+    if (!empty || !active) return;
+    if (roomShareToken) {
+        empty.hidden = true;
+        active.hidden = false;
+        if (urlInput) urlInput.value = shareUrlFromToken(serverUrl || roomShareToken);
+    } else {
+        empty.hidden = false;
+        active.hidden = true;
+        if (urlInput) urlInput.value = '';
+    }
+}
+
+function initShareControls() {
+    renderShareControls(roomShareToken);
+}
+
+function copyShareLink(explicitUrl) {
+    const input = document.getElementById('room-share-url');
+    const url = explicitUrl || (input && input.value) || shareUrlFromToken(roomShareToken);
+    if (!url) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(url).then(() => {
+            toast('Share link copied');
+        }).catch(() => {
+            toast('Could not copy share link. Copy it from the box instead.', { error: true });
+        });
+    } else if (input) {
+        input.focus();
+        input.select();
+        toast('Select and copy the link above.');
+    }
+}
+
+async function createShareLink() {
+    if (!window.CHAT_CONFIG || !CHAT_CONFIG.roomId) return;
+    const btn = document.getElementById('room-share-create-btn');
+    if (btn) btn.disabled = true;
+    try {
+        const response = await fetch(`/api/rooms/${CHAT_CONFIG.roomId}/share`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({}),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            toast(data.error || 'Could not create share link.', { error: true });
+            return;
+        }
+        const token = data.token || data.share_token || null;
+        const fullUrl = shareUrlFromToken(data.url || token);
+        renderShareControls(token, data.url || token);
+        copyShareLink(fullUrl);
+    } catch (error) {
+        toast('Could not create share link. Please try again.', { error: true });
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+}
+
+async function rotateShareLink() {
+    if (!window.CHAT_CONFIG || !CHAT_CONFIG.roomId) return;
+    const ok = await askConfirm({
+        title: 'Rotate this share link?',
+        body: 'The current link will stop working and a new read-only link will be created.',
+        confirmLabel: 'Rotate link',
+        danger: true,
+    });
+    if (!ok) return;
+    const btn = document.getElementById('room-share-rotate-btn');
+    if (btn) btn.disabled = true;
+    try {
+        const response = await fetch(`/api/rooms/${CHAT_CONFIG.roomId}/share`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ regenerate: true }),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            toast(data.error || 'Could not rotate share link.', { error: true });
+            return;
+        }
+        const token = data.token || data.share_token || null;
+        const fullUrl = shareUrlFromToken(data.url || token);
+        renderShareControls(token, data.url || token);
+        copyShareLink(fullUrl);
+    } catch (error) {
+        toast('Could not rotate share link. Please try again.', { error: true });
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+}
+
+async function revokeShareLink() {
+    if (!window.CHAT_CONFIG || !CHAT_CONFIG.roomId) return;
+    const ok = await askConfirm({
+        title: 'Revoke this share link?',
+        body: 'Anyone with the current link will no longer be able to read this room.',
+        confirmLabel: 'Revoke link',
+        danger: true,
+    });
+    if (!ok) return;
+    const btn = document.getElementById('room-share-revoke-btn');
+    if (btn) btn.disabled = true;
+    try {
+        const response = await fetch(`/api/rooms/${CHAT_CONFIG.roomId}/share`, {
+            method: 'DELETE',
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            toast(data.error || 'Could not revoke share link.', { error: true });
+            return;
+        }
+        renderShareControls(null);
+        toast('Share link revoked');
+    } catch (error) {
+        toast('Could not revoke share link. Please try again.', { error: true });
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+}
+
+function openSharePanel() {
+    if (window.innerWidth <= 768 && typeof openDrawer === 'function') {
+        openDrawer('controls');
+    }
+    const section = document.getElementById('room-share-section');
+    if (!section) {
+        toast('Only the room owner can manage share links.', { error: true });
+        return;
+    }
+    section.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    const urlInput = document.getElementById('room-share-url');
+    const createBtn = document.getElementById('room-share-create-btn');
+    if (roomShareToken && urlInput) urlInput.focus();
+    else if (createBtn) createBtn.focus();
+}
+
+window.createShareLink = createShareLink;
+window.rotateShareLink = rotateShareLink;
+window.revokeShareLink = revokeShareLink;
+window.copyShareLink = copyShareLink;
+window.openSharePanel = openSharePanel;

@@ -114,6 +114,13 @@ class Room(db.Model):
     # that made it (auth.guest_room_key), which may archive or delete it &
     # claims it on signing in. Never set once a room has an owner.
     creator_key = db.Column(db.String(64), nullable=True, index=True)
+    # Optional per-room system instructions ("Room Brief") layered beside our
+    # base harness guidance. Visible to everyone in the room & copied on fork.
+    instructions = db.Column(db.Text, nullable=True)
+    # Optional unlisted read-only share link token (/s/<share_token>). Never
+    # copied on fork; revoking clears it back to None.
+    share_token = db.Column(db.String(64), nullable=True, unique=True, index=True)
+    share_created_at = db.Column(db.Integer, nullable=True)
 
     def add_user(self, username):
         active_users = set(self.active_users.split(",")) if self.active_users else set()

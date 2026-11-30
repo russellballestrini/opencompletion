@@ -14,6 +14,8 @@ hash-linked to the room's previous event & kept in RoomEvent, insert-only:
     supersede   an edit & resend: the revision & the messages it hid
     fork        the first event of a forked room: where it came from
     attachment  a file a message carries (its blob's sha256)
+    room_instructions  a room's shared brief changed (instructionsSha256, by, byUserId)
+    room_share  a room's unlisted read-only share link created or revoked (action, by, byUserId)
     room_deleted  the room is gone; its chain stays (forensics)
 
 Lines carry digests, not text, so a chain can be shared or witnessed

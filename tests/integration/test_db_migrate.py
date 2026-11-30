@@ -271,8 +271,11 @@ def old_head_with_a_deleted_chat(database):
 
 
 # What migrations newer than 2026111201 add, appended to their tables.
-ADDED_SINCE = {"room": ("creator_key",), "message": ("created_at",)}
-ADDED_INDEXES = ("ix_room_creator_key",)
+ADDED_SINCE = {
+    "room": ("creator_key", "instructions", "share_token", "share_created_at"),
+    "message": ("created_at",),
+}
+ADDED_INDEXES = ("ix_room_creator_key", "ix_room_share_token")
 
 
 def test_an_upgrade_seeds_ids_past_every_one_the_chain_ever_saw(tmp_path):

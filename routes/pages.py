@@ -16,6 +16,7 @@ from flask import (
 import auth
 from blob_store import max_bytes as max_upload_bytes
 from models import Room
+from routes.rooms import activity_cards, room_access_denied
 
 bp = Blueprint("pages", __name__)
 
@@ -172,3 +173,77 @@ def profile_page():
     """Profile settings page — works for both authenticated users and guests."""
     user = auth.get_current_user()
     return render_template("profile.html", user=user)
+
+
+# Cap each room section returned to the command palette.
+PALETTE_ROOMS_LIMIT = 50
+
+
+def _palette_room(room):
+    return {
+        "id": room.id,
+        "name": room.name,
+        "title": room.title or room.name,
+        "is_private": bool(room.is_private),
+        "url": url_for("chat", room_name=room.name),
+    }
+
+
+@bp.route("/api/palette/items", methods=["GET"])
+def palette_items():
+    """Rooms and activities for the command palette (respects room_access_denied)."""
+    user = auth.get_current_user()
+
+    your_rooms = []
+    if user:
+        your_rooms = [
+            room
+            for room in (
+                Room.query.filter_by(is_archived=False, owner_id=user.id)
+                .order_by(Room.updated_at.desc(), Room.id.desc())
+                .limit(PALETTE_ROOMS_LIMIT)
+                .all()
+            )
+            if not room_access_denied(room, user)
+        ]
+
+    public_query = Room.query.filter_by(is_private=False, is_archived=False)
+    if your_rooms:
+        public_query = public_query.filter(
+            Room.id.notin_([room.id for room in your_rooms])
+        )
+    public_rooms = [
+        room
+        for room in (
+            public_query.order_by(Room.updated_at.desc(), Room.id.desc())
+            .limit(PALETTE_ROOMS_LIMIT)
+            .all()
+        )
+        if not room_access_denied(room, user)
+    ]
+
+    cards = [
+        card
+        for card in activity_cards()
+        if card["name"].lower().startswith("activity")
+        and card.get("listed", True)
+        and card.get("readable", True)
+    ]
+    cards.sort(key=lambda card: card["title"].lower())
+    activities = [
+        {
+            "title": card["title"],
+            "path": card["path"],
+            "kind": card.get("kind"),
+            "description": card.get("description") or "",
+        }
+        for card in cards
+    ]
+
+    return jsonify(
+        {
+            "your_rooms": [_palette_room(room) for room in your_rooms],
+            "public_rooms": [_palette_room(room) for room in public_rooms],
+            "activities": activities,
+        }
+    )
