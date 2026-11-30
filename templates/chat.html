@@ -104,20 +104,23 @@
 
         <p class="room-stats" id="room-token-estimate" hidden></p>
         <p class="download-links">
-            Download history:
+            History:
             <a href="/download_chat_history?room_name={{ room_name|urlencode }}" download="{{ room_name }}.json">JSON</a> ·
-            <a href="/download_chat_history_md?room_name={{ room_name|urlencode }}" download="{{ room_name }}.md">Markdown</a><br>
-            <a href="/verify">Verify a JSON download</a> in your browser.
+            <a href="/download_chat_history_md?room_name={{ room_name|urlencode }}" download="{{ room_name }}.md">Markdown</a> ·
+            <a href="/verify">Verify</a>
         </p>
 
-        <div class="button-stack utility-quick-actions">
-            <button type="button" id="inline-verify-btn" class="btn btn-secondary btn-block" onclick="openVerifyChainModal()">Verify chain in browser</button>
-            <button type="button" id="utility-files-btn" class="btn btn-secondary btn-block" onclick="openFilesDrawer()">Room files</button>
+        <div class="button-row utility-quick-actions">
+            <button type="button" id="inline-verify-btn" class="btn btn-secondary btn-sm" onclick="openVerifyChainModal()">Verify chain</button>
+            <button type="button" id="utility-files-btn" class="btn btn-secondary btn-sm" onclick="openFilesDrawer()">Files</button>
         </div>
 
         <section id="room-brief-section" class="room-brief-section">
             <details id="room-brief-details" class="room-brief-details">
-                <summary>Room brief</summary>
+                <summary class="utility-fold-summary">
+                    <span>Room brief</span>
+                    <span id="room-brief-badge" class="utility-status-pill"{% if not (current_room and current_room.instructions) %} hidden{% endif %}>Set</span>
+                </summary>
                 <div class="room-brief-body">
                     <details class="room-base-guidance-fold">
                         <summary>Base guidance</summary>
@@ -136,24 +139,31 @@
 
         {% if current_room and may_remove_room(current_room, user) %}
         <section id="room-share-section" class="room-share-section">
-            <h3>Read-only link</h3>
-            <div id="room-share-empty"{% if current_room.share_token %} hidden{% endif %}>
-                <button type="button" id="room-share-create-btn" class="btn btn-secondary btn-block" onclick="createShareLink()">Create read-only link</button>
-                <p class="form-hint">Anyone with this unlisted link can read this room without signing in.</p>
-            </div>
-            <div id="room-share-active"{% if not current_room.share_token %} hidden{% endif %}>
-                <label class="visually-hidden" for="room-share-url">Read-only share link</label>
-                <input type="text" id="room-share-url" class="form-input" readonly value="">
-                <div class="button-row">
-                    <button type="button" id="room-share-copy-btn" class="btn" onclick="copyShareLink()">Copy</button>
-                    <button type="button" id="room-share-rotate-btn" class="btn btn-secondary" onclick="rotateShareLink()">Rotate</button>
-                    <button type="button" id="room-share-revoke-btn" class="btn btn-danger" onclick="revokeShareLink()">Revoke</button>
+            <details id="room-share-details" class="room-share-details">
+                <summary class="utility-fold-summary">
+                    <span>Read-only link</span>
+                    <span id="room-share-badge" class="utility-status-pill"{% if not current_room.share_token %} hidden{% endif %}>Live</span>
+                </summary>
+                <div class="room-share-body">
+                    <div id="room-share-empty"{% if current_room.share_token %} hidden{% endif %}>
+                        <button type="button" id="room-share-create-btn" class="btn btn-secondary btn-block" onclick="createShareLink()">Create read-only link</button>
+                        <p class="form-hint">Anyone with this unlisted link can read this room without signing in.</p>
+                    </div>
+                    <div id="room-share-active"{% if not current_room.share_token %} hidden{% endif %}>
+                        <label class="visually-hidden" for="room-share-url">Read-only share link</label>
+                        <input type="text" id="room-share-url" class="form-input" readonly value="">
+                        <div class="button-row">
+                            <button type="button" id="room-share-copy-btn" class="btn" onclick="copyShareLink()">Copy</button>
+                            <button type="button" id="room-share-rotate-btn" class="btn btn-secondary" onclick="rotateShareLink()">Rotate</button>
+                            <button type="button" id="room-share-revoke-btn" class="btn btn-danger" onclick="revokeShareLink()">Revoke</button>
+                        </div>
+                    </div>
                 </div>
-            </div>
+            </details>
         </section>
         {% endif %}
 
-        <div class="button-stack">
+        <div class="button-stack utility-toggles">
             <button type="button" id="compare-btn" class="btn btn-secondary btn-block btn-toggle" data-on="false" onclick="toggleComparePicker()" title="Ask up to 3 models to answer your next message side-by-side">Compare models</button>
             <button type="button" id="auto-play-tts-btn" class="btn btn-secondary btn-block btn-toggle" data-on="false" onclick="toggleAutoPlayTTS()">Read replies aloud</button>
             <button type="button" id="thinking-btn" class="btn btn-secondary btn-block btn-toggle" data-on="true" onclick="toggleThinking()">Disable thinking</button>
@@ -168,7 +178,7 @@
                <button type="button" id="cancel-activity-btn" class="btn btn-danger btn-block" onclick="cancelActivity()">Cancel activity</button>
            </div>
            <div id="activity-list-section">
-               <label for="activity-select">Activity</label>
+               <label class="visually-hidden" for="activity-select">Activity</label>
                <div class="select-row">
                    <select id="activity-select">
                        <option value="">Choose an activity</option>

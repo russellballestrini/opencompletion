@@ -663,6 +663,8 @@ function enableDownloadButton(messageId, playButton, audioSource, voice) {
 // Multi-Model Compare: pick up to 3 models to answer the same prompt
 // =========================================================================
 
+let compareFilterText = '';
+
 function availableCompareModels() {
     const select = document.getElementById('model-select');
     if (!select) return [];
@@ -674,15 +676,114 @@ function availableCompareModels() {
 function updateCompareButtonDisplay() {
     const btn = document.getElementById('compare-btn');
     if (!btn) return;
-    const active = comparePickerOpen || compareModels.length >= 2;
-    btn.dataset.on = String(active);
-    if (compareModels.length >= 2) {
+    const active = compareModels.length >= 2;
+    btn.dataset.on = String(active || comparePickerOpen);
+    if (active && comparePickerOpen) {
+        btn.textContent = `Done comparing (${compareModels.length})`;
+    } else if (active) {
         btn.textContent = `Comparing ${compareModels.length} models`;
     } else if (comparePickerOpen) {
         btn.textContent = 'Close compare';
     } else {
         btn.textContent = 'Compare models';
     }
+}
+
+function closeComparePicker(clearSelection) {
+    comparePickerOpen = false;
+    compareFilterText = '';
+    if (clearSelection || compareModels.length < 2) {
+        compareModels = [];
+    }
+    renderCompareBar();
+}
+
+function stopCompareMode() {
+    comparePickerOpen = false;
+    compareFilterText = '';
+    compareModels = [];
+    renderCompareBar();
+}
+
+function buildSelectedChip(modelId) {
+    const chip = document.createElement('span');
+    chip.className = 'compare-selected-chip';
+
+    const name = document.createElement('span');
+    name.className = 'compare-selected-name';
+    name.textContent = modelId;
+    chip.appendChild(name);
+
+    const removeBtn = document.createElement('button');
+    removeBtn.type = 'button';
+    removeBtn.className = 'compare-selected-remove';
+    removeBtn.setAttribute('aria-label', `Remove ${modelId} from compare`);
+    removeBtn.title = `Remove ${modelId}`;
+    removeBtn.textContent = '×';
+    removeBtn.addEventListener('click', () => {
+        const idx = compareModels.indexOf(modelId);
+        if (idx >= 0) compareModels.splice(idx, 1);
+        if (!comparePickerOpen && compareModels.length < 2) {
+            compareModels = [];
+        }
+        renderCompareBar();
+    });
+    chip.appendChild(removeBtn);
+    return chip;
+}
+
+function renderComparePills(listEl, available) {
+    listEl.textContent = '';
+    if (available.length === 0) {
+        const empty = document.createElement('span');
+        empty.className = 'form-hint';
+        empty.textContent = 'Models are still loading…';
+        listEl.appendChild(empty);
+        return;
+    }
+    const query = compareFilterText.trim().toLowerCase();
+    const filtered = query
+        ? available.filter((id) => id.toLowerCase().includes(query))
+        : available;
+
+    if (filtered.length === 0) {
+        const empty = document.createElement('span');
+        empty.className = 'form-hint';
+        empty.textContent = `No models match "${compareFilterText.trim()}".`;
+        listEl.appendChild(empty);
+        return;
+    }
+
+    filtered.forEach((modelId) => {
+        const selected = compareModels.includes(modelId);
+        const pill = document.createElement('button');
+        pill.type = 'button';
+        pill.className = selected ? 'compare-model-pill is-selected' : 'compare-model-pill';
+        pill.setAttribute('aria-pressed', String(selected));
+        if (selected) {
+            const check = document.createElement('span');
+            check.className = 'compare-pill-check';
+            check.setAttribute('aria-hidden', 'true');
+            check.textContent = '✓';
+            pill.appendChild(check);
+        }
+        const label = document.createElement('span');
+        label.textContent = modelId;
+        pill.appendChild(label);
+        pill.addEventListener('click', () => {
+            const idx = compareModels.indexOf(modelId);
+            if (idx >= 0) {
+                compareModels.splice(idx, 1);
+            } else if (compareModels.length >= 3) {
+                toast('Compare up to 3 models at a time.');
+                return;
+            } else {
+                compareModels.push(modelId);
+            }
+            renderCompareBar();
+        });
+        listEl.appendChild(pill);
+    });
 }
 
 function renderCompareBar() {
@@ -692,14 +793,76 @@ function renderCompareBar() {
     if (available.length > 0) {
         compareModels = compareModels.filter((m) => available.includes(m)).slice(0, 3);
     }
-    if (!comparePickerOpen) {
+
+    const form = document.getElementById('message-form');
+    if (form) form.classList.toggle('is-comparing', compareModels.length >= 2);
+
+    // Collapsed + fewer than 2 selected: hide compare bar entirely.
+    if (!comparePickerOpen && compareModels.length < 2) {
         bar.hidden = true;
+        bar.className = 'compare-models-bar';
         bar.textContent = '';
         updateCompareButtonDisplay();
         return;
     }
 
+    // Collapsed + 2-3 models selected: compact active compare strip above composer.
+    if (!comparePickerOpen) {
+        bar.hidden = false;
+        bar.className = 'compare-models-bar is-summary';
+        bar.textContent = '';
+
+        const head = document.createElement('div');
+        head.className = 'compare-models-head';
+
+        const badge = document.createElement('span');
+        badge.className = 'compare-summary-label';
+        badge.textContent = `Comparing ${compareModels.length} models`;
+        head.appendChild(badge);
+
+        const actions = document.createElement('div');
+        actions.className = 'compare-summary-actions';
+
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'compare-bar-action';
+        editBtn.textContent = 'Edit';
+        editBtn.title = 'Choose different models to compare';
+        editBtn.addEventListener('click', () => {
+            comparePickerOpen = true;
+            renderCompareBar();
+        });
+        actions.appendChild(editBtn);
+
+        const stopBtn = document.createElement('button');
+        stopBtn.type = 'button';
+        stopBtn.className = 'compare-bar-action compare-bar-stop';
+        stopBtn.textContent = 'Stop';
+        stopBtn.title = 'Stop comparing and return to single-model replies';
+        stopBtn.setAttribute('aria-label', 'Stop comparing models');
+        stopBtn.addEventListener('click', stopCompareMode);
+        actions.appendChild(stopBtn);
+
+        head.appendChild(actions);
+        bar.appendChild(head);
+
+        const chips = document.createElement('div');
+        chips.className = 'compare-selected-strip';
+        compareModels.forEach((m) => chips.appendChild(buildSelectedChip(m)));
+        bar.appendChild(chips);
+
+        updateCompareButtonDisplay();
+        keepNewestInView();
+        return;
+    }
+
+    // Expanded chooser panel.
+    const filterHadFocus = document.activeElement && document.activeElement.id === 'compare-filter-input';
+    const filterSelStart = filterHadFocus ? document.activeElement.selectionStart : null;
+    const filterSelEnd = filterHadFocus ? document.activeElement.selectionEnd : null;
+
     bar.hidden = false;
+    bar.className = 'compare-models-bar is-expanded';
     bar.textContent = '';
 
     const head = document.createElement('div');
@@ -708,22 +871,36 @@ function renderCompareBar() {
     const label = document.createElement('span');
     label.className = 'compare-models-label';
     label.textContent = compareModels.length >= 2
-        ? `Compare (${compareModels.length}/3): ${compareModels.join(' · ')}`
+        ? `Compare ready (${compareModels.length}/3)`
         : `Compare models (${compareModels.length}/3) — pick 2 or 3`;
     head.appendChild(label);
 
-    const closeBtn = document.createElement('button');
-    closeBtn.type = 'button';
-    closeBtn.className = 'compare-models-close';
-    closeBtn.setAttribute('aria-label', 'Close compare models');
-    closeBtn.title = 'Close compare models';
-    closeBtn.textContent = '×';
-    closeBtn.addEventListener('click', () => {
-        comparePickerOpen = false;
-        compareModels = [];
-        renderCompareBar();
-    });
-    head.appendChild(closeBtn);
+    const headActions = document.createElement('div');
+    headActions.className = 'compare-head-actions';
+
+    if (compareModels.length > 0) {
+        const clearBtn = document.createElement('button');
+        clearBtn.type = 'button';
+        clearBtn.className = 'compare-bar-action compare-bar-stop';
+        clearBtn.textContent = 'Clear';
+        clearBtn.title = 'Clear selected models and stop comparing';
+        clearBtn.addEventListener('click', stopCompareMode);
+        headActions.appendChild(clearBtn);
+    }
+
+    const doneBtn = document.createElement('button');
+    doneBtn.type = 'button';
+    doneBtn.className = compareModels.length >= 2
+        ? 'compare-bar-action compare-bar-done'
+        : 'compare-bar-action';
+    doneBtn.textContent = compareModels.length >= 2 ? 'Done' : 'Close';
+    doneBtn.title = compareModels.length >= 2
+        ? 'Hide model chooser and keep comparing selected models'
+        : 'Close model chooser';
+    doneBtn.addEventListener('click', () => closeComparePicker(false));
+    headActions.appendChild(doneBtn);
+
+    head.appendChild(headActions);
     bar.appendChild(head);
 
     const list = document.createElement('div');
@@ -731,56 +908,73 @@ function renderCompareBar() {
     list.setAttribute('role', 'group');
     list.setAttribute('aria-label', 'Models to compare');
 
-    if (available.length === 0) {
-        const empty = document.createElement('span');
-        empty.className = 'form-hint';
-        empty.textContent = 'Models are still loading…';
-        list.appendChild(empty);
-    } else {
-        available.forEach((modelId) => {
-            const selected = compareModels.includes(modelId);
-            const pill = document.createElement('button');
-            pill.type = 'button';
-            pill.className = 'compare-model-pill';
-            pill.setAttribute('aria-pressed', String(selected));
-            pill.textContent = modelId;
-            pill.addEventListener('click', () => {
-                const idx = compareModels.indexOf(modelId);
-                if (idx >= 0) {
-                    compareModels.splice(idx, 1);
-                } else if (compareModels.length >= 3) {
-                    toast('Compare up to 3 models at a time.');
-                    return;
-                } else {
-                    compareModels.push(modelId);
-                }
-                renderCompareBar();
-            });
-            list.appendChild(pill);
+    // Keep selected models pinned first so they stay visible while picking.
+    const orderedAvailable = available.slice().sort((a, b) => {
+        const ia = compareModels.indexOf(a);
+        const ib = compareModels.indexOf(b);
+        if (ia >= 0 && ib >= 0) return ia - ib;
+        if (ia >= 0) return -1;
+        if (ib >= 0) return 1;
+        return 0;
+    });
+
+    if (available.length > 8) {
+        const filterInput = document.createElement('input');
+        filterInput.type = 'search';
+        filterInput.id = 'compare-filter-input';
+        filterInput.className = 'compare-filter-input';
+        filterInput.placeholder = `Filter ${available.length} models…`;
+        filterInput.setAttribute('aria-label', 'Filter models to compare');
+        filterInput.value = compareFilterText;
+        filterInput.addEventListener('input', () => {
+            compareFilterText = filterInput.value;
+            renderComparePills(list, orderedAvailable);
         });
+        filterInput.addEventListener('keydown', (event) => {
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                closeComparePicker(false);
+            }
+        });
+        bar.appendChild(filterInput);
+        if (filterHadFocus) {
+            requestAnimationFrame(() => {
+                filterInput.focus();
+                if (filterSelStart !== null && filterSelEnd !== null) {
+                    try { filterInput.setSelectionRange(filterSelStart, filterSelEnd); } catch (e) {}
+                }
+            });
+        }
     }
+
+    renderComparePills(list, orderedAvailable);
     bar.appendChild(list);
     updateCompareButtonDisplay();
     keepNewestInView();
 }
 
 function toggleComparePicker() {
-    comparePickerOpen = !comparePickerOpen;
-    if (!comparePickerOpen) {
-        compareModels = [];
-    } else if (compareModels.length === 0) {
+    if (comparePickerOpen) {
+        // Collapsing preserves a valid 2-3 model compare selection.
+        closeComparePicker(false);
+        return;
+    }
+    comparePickerOpen = true;
+    if (compareModels.length === 0) {
         const current = document.getElementById('model-select')?.value;
         if (current && current !== 'None' && availableCompareModels().includes(current)) {
             compareModels = [current];
         }
     }
     renderCompareBar();
-    if (comparePickerOpen && window.innerWidth <= 768 && typeof closeDrawer === 'function') {
+    if (window.innerWidth <= 768 && typeof closeDrawer === 'function') {
         closeDrawer();
     }
 }
 
 window.toggleComparePicker = toggleComparePicker;
+window.closeComparePicker = closeComparePicker;
+window.stopCompareMode = stopCompareMode;
 window.renderCompareBar = renderCompareBar;
 
 // =========================================================================
@@ -793,9 +987,14 @@ function syncRoomBriefUI(text) {
     if (input && input.value !== roomBriefText) {
         input.value = roomBriefText;
     }
+    const hasBrief = Boolean(roomBriefText.trim());
     const pill = document.getElementById('room-brief-pill');
     if (pill) {
-        pill.hidden = !roomBriefText.trim();
+        pill.hidden = !hasBrief;
+    }
+    const badge = document.getElementById('room-brief-badge');
+    if (badge) {
+        badge.hidden = !hasBrief;
     }
 }
 
@@ -897,6 +1096,8 @@ function renderShareControls(token, serverUrl) {
     const empty = document.getElementById('room-share-empty');
     const active = document.getElementById('room-share-active');
     const urlInput = document.getElementById('room-share-url');
+    const badge = document.getElementById('room-share-badge');
+    if (badge) badge.hidden = !roomShareToken;
     if (!empty || !active) return;
     if (roomShareToken) {
         empty.hidden = true;
@@ -1027,6 +1228,8 @@ function openSharePanel() {
         toast('Only the room owner can manage share links.', { error: true });
         return;
     }
+    const details = document.getElementById('room-share-details');
+    if (details) details.open = true;
     section.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     const urlInput = document.getElementById('room-share-url');
     const createBtn = document.getElementById('room-share-create-btn');

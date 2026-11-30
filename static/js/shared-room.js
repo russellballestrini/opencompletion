@@ -249,9 +249,9 @@
             const permalink = doc.createElement('a');
             permalink.className = 'message-permalink';
             permalink.href = '#msg-' + msg.id;
-            permalink.textContent = '#';
-            permalink.setAttribute('aria-label', 'Link to message ' + msg.id);
-            permalink.title = 'Copy link to this message';
+            permalink.textContent = 'Link';
+            permalink.setAttribute('aria-label', 'Copy permalink to message ' + msg.id);
+            permalink.title = 'Copy permalink to this message';
             permalink.addEventListener('click', () => {
                 highlightHashTarget('#msg-' + msg.id);
                 if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
