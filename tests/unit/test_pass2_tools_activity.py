@@ -260,15 +260,7 @@ def test_forget_room_with_held_turn_lock_and_execute_deleted_row(
     ["../other", "svc/1", "svc?x=1", "svc#frag", "svc 1", "", "..", ".", None],
 )
 def test_destroy_rejects_unsafe_service_id(mini_app, room, monkeypatch, bad_id):
-    sandbox = Sandbox(
-        room_id=room.id,
-        service_id="svc-ok",
-        name="oc-bad",
-        state="running",
-    )
-    db.session.add(sandbox)
-    db.session.commit()
-    sandbox.service_id = bad_id
+    sandbox = SimpleNamespace(id=999, room_id=room.id, service_id=bad_id)
 
     called = []
     monkeypatch.setattr(tool_sandbox, "_keys", lambda: ("pub", "sec"))
@@ -700,7 +692,7 @@ def test_post_feedback_handles_tmp_add_and_tmp_append_llms_response():
 
 
 @pytest.mark.parametrize("bad_target", ["missing_colon", "unknown_sec:q2", "s1:nope"])
-def test_next_section_and_step_falls_back_on_invalid_target(bad_target):
+def test_next_section_and_step_raises_value_error_on_invalid_target(bad_target):
     content = {
         "sections": [
             {
@@ -721,9 +713,8 @@ def test_next_section_and_step_falls_back_on_invalid_target(bad_target):
         state=state,
         next_target=bad_target,
     )
-    sec, step = activity_engine._next_section_and_step(turn)
-    assert sec["section_id"] == "s1"
-    assert step["step_id"] == "q2"
+    with pytest.raises(ValueError, match="Invalid navigation target"):
+        activity_engine._next_section_and_step(turn)
 
 
 # -- activity.py --------------------------------------------------------------

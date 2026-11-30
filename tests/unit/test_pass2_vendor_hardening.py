@@ -33,8 +33,8 @@ class TestToolcallRepairHardening(unittest.TestCase):
     def test_leak_tail_regex_is_linear_on_pathological_inputs(self):
         for evil in (
             "</>" * 50 + "x",
-            "]<]" * 50 + "x",
-            "]<]a" * 50 + "x",
+            "]<]" * 50 + "!",
+            "]<]a" * 50 + "!",
             " " * 2000 + "x",
         ):
             t0 = time.monotonic()

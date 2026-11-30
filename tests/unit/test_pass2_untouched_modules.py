@@ -425,9 +425,16 @@ def test_browser_outer_timeout_propagates_and_empty_tool_result(monkeypatch):
 
 
 def test_oversight_seen_bounded_and_detects_loop():
+    def _alpha_tag(n):
+        chars = []
+        for _ in range(4):
+            chars.append(chr(ord("a") + (n % 26)))
+            n //= 26
+        return "".join(chars)
+
     watch = oversight.Watch(0)
     big_log = "\n".join(
-        f"unique-action-line-{i}" for i in range(oversight.MAX_SEEN + 500)
+        f"unique-action-{_alpha_tag(i)}" for i in range(oversight.MAX_SEEN + 500)
     )
     assert watch.observe({}, big_log, 10)
     assert len(watch.seen) == oversight.MAX_SEEN

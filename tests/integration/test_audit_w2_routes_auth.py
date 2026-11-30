@@ -236,6 +236,8 @@ def test_h7_h20_delete_room_stops_replies_clears_forks_and_commits_before_destro
 
     stop_set = set()
     monkeypatch.setitem(routes.DEPS, "stop_requests", stop_set)
+    monkeypatch.setitem(routes.DEPS, "streaming_replies", {"parent-room": 1})
+    monkeypatch.delitem(routes.DEPS, "stop_room", raising=False)
 
     observed_during_destroy = {}
 

@@ -91,15 +91,19 @@ class _Stopped(RuntimeError):
 
 
 def _sleep_until(seconds, stopped=None):
-    """Sleep up to `seconds` in <=1s slices, aborting promptly on Stop."""
+    """Sleep up to `seconds`, slicing to <=1s when a `stopped` callback is supplied."""
     remaining = max(0.0, float(seconds))
+    if stopped is None:
+        if remaining > 0:
+            gevent.sleep(remaining)
+        return
     while remaining > 0:
-        if stopped and stopped():
+        if stopped():
             raise _Stopped("stopped: Stop was pressed")
         step = min(1.0, remaining)
         gevent.sleep(step)
         remaining -= step
-    if stopped and stopped():
+    if stopped():
         raise _Stopped("stopped: Stop was pressed")
 
 
@@ -107,8 +111,6 @@ def _patiently(call, deadline, *args, stopped=None):
     """call(*args), retrying transient failures with backoff until deadline."""
     delay = 2
     while True:
-        if stopped and stopped():
-            raise _Stopped("stopped: Stop was pressed")
         try:
             return call(*args)
         except Exception as e:  # noqa: BLE001 — only transient ones are retried
@@ -336,8 +338,6 @@ def _wait_running(service_id, stopped=None):
     woken = False
     state = None
     while time.time() < deadline:
-        if stopped and stopped():
-            raise _Stopped("stopped: Stop was pressed")
         state = _state(
             _patiently(un.get_service, deadline, service_id, stopped=stopped)
         )

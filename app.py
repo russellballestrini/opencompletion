@@ -350,6 +350,11 @@ def _safe_provider_error(exc, context=""):
     if not isinstance(status, int) and resp is not None and not isinstance(resp, dict):
         status = getattr(resp, "status_code", None)
     if isinstance(status, int):
+        if status == 400:
+            raw_msg = getattr(exc, "message", None) or str(exc)
+            detail = " ".join(str(raw_msg).split()).strip()
+            if detail and len(detail) <= 160 and not _SENSITIVE_ERROR_RE.search(detail):
+                return f"upstream HTTP 400: {detail}"
         return f"upstream HTTP {status}"
 
     # AWS botocore ClientError carries a structured response dict.

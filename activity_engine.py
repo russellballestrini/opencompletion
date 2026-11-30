@@ -1030,10 +1030,7 @@ def _next_section_and_step(turn, resolved_target=None):
             )
             if next_section is not None and next_step is not None:
                 return next_section, next_step
-        print(
-            f"[WARN] invalid or unknown navigation target {resolved_navigation!r}; "
-            "falling back to next sequential step"
-        )
+        raise ValueError(f"Invalid navigation target: {resolved_navigation!r}")
     # No navigation resolved, move to the next step or section
     return get_next_step(turn.content, turn.section["section_id"], turn.step["step_id"])
 
