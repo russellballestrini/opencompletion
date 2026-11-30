@@ -243,9 +243,13 @@ function canKeepPendingMessage() {
 }
 
 // False when this browser would not keep it (storage blocked or full).
-function keepPendingMessage(room, message, model) {
+function keepPendingMessage(room, message, model, models) {
     try {
-        sessionStorage.setItem(PENDING_MESSAGE_KEY, JSON.stringify({room, message, model}));
+        const payload = {room, message, model};
+        if (Array.isArray(models) && models.length >= 2) {
+            payload.models = models.slice(0, 3);
+        }
+        sessionStorage.setItem(PENDING_MESSAGE_KEY, JSON.stringify(payload));
         return true;
     } catch (e) {
         return false;

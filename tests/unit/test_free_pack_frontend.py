@@ -704,17 +704,25 @@ def test_permalink_label_and_compare_highlight_ux():
     messages_js = (static_js / "chat" / "5-messages.js").read_text(encoding="utf-8")
     shared_js = (static_js / "shared-room.js").read_text(encoding="utf-8")
     room_js = (static_js / "chat" / "3-room.js").read_text(encoding="utf-8")
+    composer_js = (static_js / "composer.js").read_text(encoding="utf-8")
+    home_js = (static_js / "home.js").read_text(encoding="utf-8")
     chat_html = (TEMPLATES / "chat.html").read_text(encoding="utf-8")
+    home_html = (TEMPLATES / "home.html").read_text(encoding="utf-8")
     css = STYLESHEET.read_text(encoding="utf-8")
 
     # Permalink actions read "Link", not "#".
     assert 'linkButton.textContent = "Link"' in messages_js
     assert "permalink.textContent = 'Link'" in shared_js
 
-    # Model chooser & compare are consolidated into the composer model picker (no separate sidebar compare button).
+    # Model chooser & compare are consolidated in composerModelPicker for both home & chat.
     assert 'id="compare-btn"' not in chat_html
+    assert 'id="home-models-bar"' in home_html
+    assert "function composerModelPicker(" in composer_js
+    assert "composerModelPicker(" in home_js
+    assert "composerModelPicker(" in room_js
     assert '.compare-model-pill[aria-pressed="true"]' in css
+    assert ".compare-pill-add" in css
     assert "function openModelChooser(" in room_js
     assert "function closeComparePicker(" in room_js
     assert "function stopCompareMode(" in room_js
-    assert "compare-models-bar is-summary" in room_js
+    assert "compare-models-bar is-summary" in composer_js

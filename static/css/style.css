@@ -4674,6 +4674,80 @@ button.sidebar-more {
     line-height: 1;
 }
 
+.compare-pill-x {
+    font-size: 14px;
+    line-height: 1;
+    opacity: 0.8;
+    margin-left: 1px;
+}
+
+.compare-pill-group {
+    display: inline-flex;
+    align-items: stretch;
+    border: 1px solid var(--border-color);
+    border-radius: 999px;
+    background-color: var(--bg-secondary);
+    max-width: 100%;
+    overflow: hidden;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.compare-pill-group:hover,
+.compare-pill-group:focus-within {
+    border-color: var(--button-primary);
+}
+
+.compare-pill-group.is-kbd-active,
+.compare-model-pill.is-kbd-active {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+}
+
+.compare-pill-group .compare-pill-main {
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    padding: 4px 8px 4px 10px;
+}
+
+.compare-pill-group .compare-pill-main:hover,
+.compare-pill-group .compare-pill-main:focus-visible {
+    background-color: var(--bg-hover);
+    border-color: transparent;
+}
+
+.compare-pill-add {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 24px;
+    padding: 0 7px 0 6px;
+    border: none;
+    border-left: 1px solid var(--border-color);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 1;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.compare-pill-add:hover,
+.compare-pill-add:focus-visible {
+    background-color: var(--button-primary);
+    color: #fff;
+}
+
+.compare-pill-recent {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background-color: var(--button-primary);
+    flex-shrink: 0;
+}
+
 .ask-another-picker {
     display: inline-flex;
     flex-wrap: wrap;
@@ -4903,6 +4977,18 @@ details[open] > .utility-fold-summary::before {
         min-height: 36px;
         padding: 6px 12px;
         font-size: 13px;
+    }
+
+    .compare-pill-group .compare-pill-main {
+        min-height: 36px;
+        padding: 6px 10px 6px 12px;
+    }
+
+    .compare-pill-add {
+        min-width: 34px;
+        min-height: 36px;
+        padding: 0 10px;
+        font-size: 16px;
     }
 
     .compare-bar-action {

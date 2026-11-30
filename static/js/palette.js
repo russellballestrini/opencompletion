@@ -195,6 +195,21 @@
                     },
                 });
             }
+        } else if (typeof window !== 'undefined' && window.HOME_CONFIG) {
+            actions.push({
+                id: 'action:compare-models',
+                group: 'Actions',
+                label: 'Compare models',
+                subtitle: 'Choose 1–3 models in the composer',
+                keywords: 'choose switch model picker multi model benchmark side by side',
+                run: () => {
+                    if (typeof h.openCompareModels === 'function') return h.openCompareModels();
+                    if (typeof window.openModelChooser === 'function') return window.openModelChooser();
+                    if (typeof window.toggleComparePicker === 'function') return window.toggleComparePicker();
+                    const select = document.getElementById('composer-model');
+                    if (select && typeof select.focus === 'function') select.focus();
+                },
+            });
         }
 
         return actions;

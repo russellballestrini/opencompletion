@@ -29,6 +29,21 @@ input.addEventListener('input', () => {
 });
 // Attach & speak (static/js/composer.js), in our message box.
 const homeTools = composerTools(composer, input);
+// Unified model chooser + compare picker (static/js/composer.js).
+const homeModelPicker = composerModelPicker(
+    composer,
+    modelSelect,
+    input,
+    document.getElementById('home-models-bar'),
+    {
+        onNotify: (msg) => {
+            if (typeof toast === 'function') toast(msg);
+            else errorEl.textContent = msg;
+        },
+    }
+);
+window.openModelChooser = () => homeModelPicker.openPicker();
+window.toggleComparePicker = () => homeModelPicker.togglePicker();
 // Home's unsent words, kept apart from every room's.
 const homeDraft = keepDraft(input, 'home');
 
@@ -63,6 +78,7 @@ function showMode() {
     const locked = mode === 'private' && !HOME_CONFIG.signedIn;
     input.disabled = sendButton.disabled = locked;
     modelSelect.disabled = locked || homeModels.loading();
+    if (locked && homeModelPicker.isOpen()) homeModelPicker.closePicker(false);
     composer.querySelectorAll('.composer-tool').forEach(tool => { tool.disabled = locked; });
     composer.classList.toggle('composer-locked', locked);
     if (locked) {
@@ -105,6 +121,7 @@ function fillModels(models) {
     const values = [...modelSelect.options].map(o => o.value);
     // A first visit gets a model that answers, not a silent room.
     modelSelect.value = values.includes(saved) ? saved : (models[0] || 'None');
+    homeModelPicker.syncFromOptions();
 }
 
 fetch('/models')
@@ -142,6 +159,7 @@ function showPending(on) {
     statusEl.hidden = !on;
     statusEl.textContent = on ? 'Creating your chat…' : '';
     if (on) {
+        if (homeModelPicker.isOpen()) homeModelPicker.closePicker(false);
         sendButton.disabled = modelSelect.disabled = true;
         composer.querySelectorAll('.composer-tool').forEach(tool => { tool.disabled = true; });
         modeButtons.forEach(button => { button.disabled = true; });
@@ -198,10 +216,14 @@ async function startChat() {
             message = [message, links].filter(Boolean).join('\n\n');
         }
         // Without this handoff the new chat would open without our message.
-        if (!keepPendingMessage(room, message, model)) {
+        const selectedModels = homeModelPicker.getSelected();
+        const compareList = selectedModels.length >= 2 ? selectedModels.slice(0, 3) : null;
+        if (compareList) model = compareList[0];
+        if (!keepPendingMessage(room, message, model, compareList)) {
             failPending('This browser would not keep your message (storage blocked or full), so the chat was not opened. Allow site storage & try again.');
             return;
         }
+        homeModelPicker.recordRecent(compareList || (model && model !== 'None' ? [model] : []));
         try { localStorage.setItem('selectedModel', model); } catch (e) {}
         if (mode !== 'private') rememberRecentChat(room, null, {id: made.id, anyoneMayRetitle: made.anyone_may_retitle, mayRemove: made.may_remove});
         homeDraft.clear();  // sent: it lives in its chat now
