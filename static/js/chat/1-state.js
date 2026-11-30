@@ -111,3 +111,15 @@ const imageBase64Cache = new Map();  // Cache fetched external images as base64
 
 // CORS proxy for ethical external image fetching (respects robots.txt)
 const CORS_PROXY_URL = 'https://cors-proxy.uncloseai.com/api/fetch';
+
+// Multi-model compare mode (up to 3 models answering side-by-side)
+let comparePickerOpen = false;
+let compareModels = [];
+
+// Per-room brief (custom system instructions) & read-only share token
+let roomBriefText = (window.CHAT_CONFIG && window.CHAT_CONFIG.instructions) || '';
+let roomShareToken = (window.CHAT_CONFIG && window.CHAT_CONFIG.shareToken) || null;
+
+// In-room message search state
+let roomSearchMatches = [];
+let roomSearchIndex = -1;

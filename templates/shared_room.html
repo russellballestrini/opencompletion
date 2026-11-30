@@ -1,0 +1,87 @@
+{% extends "layout.html" %}
+{% set active_nav = 'browse' %}
+
+{% block title %}{{ room_title }} - {{ brand_name }}{% endblock %}
+
+{% block head %}
+    <script src="{{ url_for('static', filename='vendor/highlight-11.6.0.min.js') }}"></script>
+    <link rel="stylesheet" href="{{ url_for('static', filename='vendor/highlight-github-11.6.0.min.css') }}" id="highlight-theme-light">
+    <link rel="stylesheet" href="{{ url_for('static', filename='vendor/highlight-github-dark-11.6.0.min.css') }}" id="highlight-theme-dark" disabled>
+    <script src="{{ url_for('static', filename='vendor/marked-9.1.2.min.js') }}"></script>
+    <script src="{{ url_for('static', filename='vendor/purify-2.5.9.min.js') }}"></script>
+    <script src="{{ url_for('static', filename='vendor/katex-0.19.1.min.js') }}"></script>
+    <link rel="stylesheet" href="{{ url_for('static', filename='vendor/katex-0.19.1.min.css') }}">
+{% endblock %}
+
+{% block content %}
+<header class="card shared-header">
+    <div class="shared-header-top">
+        <h1 class="page-title shared-title">{{ room_title }}</h1>
+        <div class="shared-meta">
+            <span class="badge shared-badge">Shared snapshot (read-only)</span>
+            <span class="shared-count">{{ message_count }} {{ 'message' if message_count == 1 else 'messages' }}</span>
+            {% if chain_root %}
+            <span class="shared-root" title="Latest Merkle root">Root <code>{{ chain_root[:12] }}…</code></span>
+            {% endif %}
+        </div>
+    </div>
+    <div class="shared-actions">
+        <button type="button" id="shared-fork-btn" class="btn" data-fork-url="/api/share/{{ share_token }}/fork">Fork to my chat</button>
+        <button type="button" id="shared-verify-btn" class="btn btn-secondary" data-download-url="/s/{{ share_token }}/download?format=json"{% if not chain_root %} disabled{% endif %}>Verify chain</button>
+        <a class="btn btn-secondary" href="/s/{{ share_token }}/download?format=json">Download JSON</a>
+        <a class="btn btn-secondary" href="/s/{{ share_token }}/download?format=md">Download Markdown</a>
+    </div>
+    <div id="shared-verify-status" class="alert shared-verify-status" role="status" aria-live="polite" hidden></div>
+</header>
+
+{% if room.instructions %}
+<section class="card shared-brief" aria-labelledby="shared-brief-heading">
+    <h2 id="shared-brief-heading">Room brief</h2>
+    <p class="shared-brief-body">{{ room.instructions }}</p>
+</section>
+{% endif %}
+
+<section id="shared-messages" class="shared-messages shared-room-messages" aria-label="Conversation">
+    {% if rendered_messages %}
+        {% for msg in rendered_messages %}
+        <article id="msg-{{ msg.id }}" class="message-wrapper {{ 'is-model' if msg.from_model else 'is-person' }}" data-message-id="{{ msg.id }}">
+            <div class="message-content">
+                <p><strong>{{ msg.username }}</strong></p>
+                <div class="shared-message-body">{{ msg.content }}</div>
+            </div>
+        </article>
+        {% endfor %}
+    {% else %}
+        <div class="empty-state">
+            <p>This shared room has no messages yet.</p>
+        </div>
+    {% endif %}
+</section>
+
+{% if shared_attachments %}
+<section class="card shared-files" aria-labelledby="shared-files-heading">
+    <h2 id="shared-files-heading">Room files ({{ shared_attachments|length }})</h2>
+    <ul class="shared-file-list files-list">
+        {% for item in shared_attachments %}
+        <li class="shared-file-item files-list-item">
+            <div class="files-list-meta">
+                <a class="files-list-name" href="{{ item.url }}">{{ item.filename }}</a>
+                <span class="shared-file-meta files-list-sub">{{ item.size_label }}</span>
+            </div>
+            <div class="files-list-actions">
+                <button type="button" class="btn btn-secondary btn-sm shared-file-preview-btn" data-preview-url="{{ item.url }}" data-preview-filename="{{ item.filename }}" data-preview-mime="{{ item.mime_type }}">Preview</button>
+                <a class="btn btn-secondary btn-sm" href="{{ item.url }}" download="{{ item.filename }}">Download</a>
+            </div>
+        </li>
+        {% endfor %}
+    </ul>
+</section>
+{% endif %}
+
+<script id="shared-room-data" type="application/json">{{ shared_data|tojson }}</script>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/verify.js') }}"></script>
+<script src="{{ url_for('static', filename='js/shared-room.js') }}"></script>
+{% endblock %}

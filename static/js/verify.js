@@ -174,6 +174,20 @@ async function verifyMessage(content, block, root) {
     }
 }
 
+function validateTranscriptObject(doc) {
+    if (doc === null || typeof doc !== 'object' || Array.isArray(doc)) {
+        throw new Error('This JSON is not a transcript: it holds no room & messages. Pick the JSON download of a room.');
+    }
+    if (doc.$schema !== VERIFY_SCHEMA) {
+        const named = typeof doc.$schema === 'string' ? '"' + doc.$schema.slice(0, 60) + '"' : 'no $schema';
+        throw new Error('This JSON is not a transcript we know: it names ' + named + ', & we check "' + VERIFY_SCHEMA + '". Pick the JSON download of a room.');
+    }
+    if (!Array.isArray(doc.messages)) {
+        throw new Error('This transcript lists no messages, so there is nothing to check. Download it again from its room.');
+    }
+    return doc;
+}
+
 // A dropped file's text as a transcript, or an Error whose message says
 // what was wrong & what to do.
 function parseTranscript(text) {
@@ -188,17 +202,7 @@ function parseTranscript(text) {
         }
         throw new Error('This file is not JSON. Pick the JSON transcript a room offers under Download history.');
     }
-    if (doc === null || typeof doc !== 'object' || Array.isArray(doc)) {
-        throw new Error('This JSON is not a transcript: it holds no room & messages. Pick the JSON download of a room.');
-    }
-    if (doc.$schema !== VERIFY_SCHEMA) {
-        const named = typeof doc.$schema === 'string' ? '"' + doc.$schema.slice(0, 60) + '"' : 'no $schema';
-        throw new Error('This JSON is not a transcript we know: it names ' + named + ', & we check "' + VERIFY_SCHEMA + '". Pick the JSON download of a room.');
-    }
-    if (!Array.isArray(doc.messages)) {
-        throw new Error('This transcript lists no messages, so there is nothing to check. Download it again from its room.');
-    }
-    return doc;
+    return validateTranscriptObject(doc);
 }
 
 // Every message of a parsed transcript checked against its root:
@@ -265,6 +269,12 @@ async function verifyTranscript(doc) {
     };
 }
 
+async function verifyTranscriptObject(transcript) {
+    const doc = validateTranscriptObject(transcript);
+    const report = await verifyTranscript(doc);
+    return Object.assign({ok: report.verdict === 'verified'}, report);
+}
+
 async function verifyTranscriptText(text) {
     return verifyTranscript(parseTranscript(text));
 }
@@ -283,6 +293,13 @@ function verdictText(report) {
     return 'This transcript carries no proofs, so there is nothing to check: its room kept no chain when these messages were written.';
 }
 
+if (typeof globalThis !== 'undefined') {
+    globalThis.verifyTranscript = verifyTranscript;
+    globalThis.verifyTranscriptObject = verifyTranscriptObject;
+    globalThis.verifyTranscriptText = verifyTranscriptText;
+    globalThis.verdictText = verdictText;
+}
+
 if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
         VERIFY_WHY,
@@ -294,9 +311,11 @@ if (typeof module !== 'undefined' && module.exports) {
         sha256Text,
         splitChainedLine,
         toHex,
+        validateTranscriptObject,
         verdictText,
         verifyMessage,
         verifyTranscript,
+        verifyTranscriptObject,
         verifyTranscriptText,
     };
 }

@@ -165,6 +165,142 @@ function addForkButton(buttonContainer, messageId) {
     buttonContainer.appendChild(forkButton);
 }
 
+// Ask another model, on a model's reply: opens a compact inline picker of
+// other available models and emits ask_another_model to answer right here.
+let activeAskAnotherCleanup = null;
+
+function closeAskAnotherPicker() {
+    if (typeof activeAskAnotherCleanup === "function") {
+        const cleanup = activeAskAnotherCleanup;
+        activeAskAnotherCleanup = null;
+        cleanup();
+    }
+    document.querySelectorAll("#chat .ask-another-picker").forEach((el) => el.remove());
+}
+
+function addAskAnotherButton(buttonContainer, messageId, currentModel) {
+    const askButton = document.createElement("button");
+    askButton.type = "button";
+    askButton.textContent = "Ask another";
+    askButton.className = "ask-another-button";
+    askButton.title = "Ask another model to answer here";
+    askButton.addEventListener("click", (event) => {
+        event.stopPropagation();
+        const existing = buttonContainer.querySelector(".ask-another-picker");
+        if (existing) {
+            closeAskAnotherPicker();
+            return;
+        }
+        closeAskAnotherPicker();
+
+        const wrapper = buttonContainer.closest(".message-wrapper");
+        const alreadyAnswered = currentModel || (wrapper && wrapper.dataset.username) || "";
+        const modelSelect = document.getElementById("model-select");
+        const options = modelSelect
+            ? Array.from(modelSelect.options)
+                .filter((opt) => !opt.disabled && opt.value && opt.value !== "None" && opt.value !== alreadyAnswered)
+                .map((opt) => opt.value)
+            : [];
+
+        if (!options.length) {
+            toast("No other models are available right now.");
+            return;
+        }
+
+        const picker = document.createElement("span");
+        picker.className = "ask-another-picker";
+
+        const select = document.createElement("select");
+        select.className = "ask-another-select";
+        select.setAttribute("aria-label", "Choose another model to answer");
+
+        const placeholder = document.createElement("option");
+        placeholder.value = "";
+        placeholder.textContent = "Choose a model…";
+        select.appendChild(placeholder);
+
+        options.forEach((modelId) => {
+            const opt = document.createElement("option");
+            opt.value = modelId;
+            opt.textContent = modelId;
+            select.appendChild(opt);
+        });
+
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "ask-another-cancel";
+        cancelBtn.setAttribute("aria-label", "Cancel");
+        cancelBtn.title = "Cancel";
+        cancelBtn.textContent = "×";
+
+        const onOutsideClick = (e) => {
+            if (!picker.contains(e.target) && e.target !== askButton) {
+                closeAskAnotherPicker();
+            }
+        };
+        const onDocKeydown = (e) => {
+            if (e.key === "Escape") {
+                e.preventDefault();
+                closeAskAnotherPicker();
+                askButton.focus();
+            }
+        };
+        activeAskAnotherCleanup = () => {
+            document.removeEventListener("click", onOutsideClick);
+            document.removeEventListener("keydown", onDocKeydown);
+        };
+        document.addEventListener("click", onOutsideClick);
+        document.addEventListener("keydown", onDocKeydown);
+
+        select.addEventListener("change", () => {
+            const chosen = select.value;
+            if (!chosen) return;
+            socket.emit("ask_another_model", {
+                room_name: room_name,
+                model: chosen,
+                message_id: messageId,
+                enable_thinking: enableThinking,
+                bare: bareReplies,
+            });
+            closeAskAnotherPicker();
+        });
+
+        cancelBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            closeAskAnotherPicker();
+            askButton.focus();
+        });
+
+        picker.append(select, cancelBtn);
+        askButton.after(picker);
+        select.focus();
+    });
+    buttonContainer.appendChild(askButton);
+}
+
+// Message permalink (#msg-<id>): copies a direct link to this message.
+function addPermalinkButton(buttonContainer, messageId) {
+    const linkButton = document.createElement("button");
+    linkButton.type = "button";
+    linkButton.textContent = "#";
+    linkButton.className = "permalink-button";
+    linkButton.title = "Copy link to this message";
+    linkButton.setAttribute("aria-label", "Copy link to this message");
+    linkButton.addEventListener("click", () => {
+        const url = `${window.location.origin}/chat/${encodeURIComponent(room_name)}#msg-${messageId}`;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(url).then(() => {
+                toast("Message link copied");
+            }).catch(() => {
+                toast("Could not copy message link.", { error: true });
+            });
+        } else {
+            toast("Could not copy message link.", { error: true });
+        }
+    });
+    buttonContainer.appendChild(linkButton);
+}
+
 // Versions, on a message that was edited & resent: Edit & resend keeps
 // what it replaced (the earlier words & everything said after them), & this
 // pager opens each earlier version under the message, read only & only on
@@ -304,7 +440,7 @@ socket.on("chat_message", (data) => {
     if (stored) {
         newMessage.dataset.rawMarkdown = data.content;
 
-        const buttonContainer = messageButtons(data.id, newMessage, false);
+        const buttonContainer = messageButtons(data.id, newMessage, Boolean(data.from_model), data.username);
         messageWrapper.appendChild(buttonContainer);
     }
 
@@ -423,7 +559,7 @@ function labelThinking(details, state) {
 // A message's action row. Copy, Edit & Play read its words when clicked
 // (`content.dataset.rawMarkdown`), so an edit, or a reply that grew since
 // its row was drawn, is never acted on as it once was.
-function messageButtons(id, content, fromModel) {
+function messageButtons(id, content, fromModel, senderName) {
     const buttonContainer = document.createElement("div");
     buttonContainer.className = "button-container";
     const words = () => content.dataset.rawMarkdown || "";
@@ -457,7 +593,11 @@ function messageButtons(id, content, fromModel) {
     downloadButton.style.display = "none";
     downloadButton.dataset.messageId = id;
     buttonContainer.appendChild(downloadButton);
-    if (fromModel) addForkButton(buttonContainer, id);
+    if (fromModel) {
+        addForkButton(buttonContainer, id);
+        addAskAnotherButton(buttonContainer, id, senderName);
+    }
+    addPermalinkButton(buttonContainer, id);
     return buttonContainer;
 }
 
@@ -499,7 +639,7 @@ function drawStoredMessage(data) {
     // A reply still streaming gets its actions when it ends, like one we
     // watched from its first word.
     if (!data.streaming) {
-        messageWrapper.appendChild(messageButtons(data.id, newMessage, data.from_model));
+        messageWrapper.appendChild(messageButtons(data.id, newMessage, data.from_model, data.username));
     }
     if (data.thinking) {
         messageWrapper.appendChild(thinkingBlock(data.thinking, Boolean(data.streaming) && !data.content));
@@ -604,7 +744,10 @@ socket.on("replies_streaming", (data) => {
     }
     joinedJustNow = false;
 });
-socket.on("room_stats", pruneStaleReconnectMessages);
+socket.on("room_stats", () => {
+    pruneStaleReconnectMessages();
+    scrollToPermalinkHash();
+});
 
 socket.on("delete_processing_message", (msg_id) => {
     // A reply has ended: its placeholder goes now unless its first chunk
@@ -960,12 +1103,14 @@ function finishReply(messageWrapper, content, stream) {
     }
     if (details && details.dataset.state === "streaming") labelThinking(details, "");
     const text = messageBuffers[id];
+    const modelName = data.model_name || stream.model || messageWrapper.dataset.username || "";
+    if (modelName) messageWrapper.dataset.username = modelName;
     delete messageWrapper.dataset.streaming;
     forgetStream(id);
 
     // Its actions, unless it has them (a reply history drew complete).
     if (messageWrapper.querySelector(".button-container")) return;
-    const buttonContainer = messageButtons(id, content, true);
+    const buttonContainer = messageButtons(id, content, true, modelName);
     const playButton = Array.from(buttonContainer.querySelectorAll("button")).find(btn => btn.textContent === "Play");
     // Read aloud using raw markdown fallback if detached; DOM-filtered when mounted
     const spoken = () => content.dataset.rawMarkdown || "";
@@ -1438,3 +1583,177 @@ function cancelEdit(messageId, messageContentContainer) {
     const messageWrapper = messageContentContainer.closest('.message-wrapper');
     exitEditControls(messageWrapper, messageId, messageContentContainer);
 }
+
+// =========================================================================
+// Message Permalinks (#msg-<id>): scroll to and highlight the linked message
+// =========================================================================
+
+let lastScrolledPermalinkHash = null;
+
+function scrollToPermalinkHash(force) {
+    const hash = window.location.hash || "";
+    const match = /^#msg-(\d+)$/.exec(hash);
+    if (!match) return false;
+    if (!force && lastScrolledPermalinkHash === hash) return false;
+    const target = document.getElementById("message-" + match[1]);
+    if (!target) return false;
+    lastScrolledPermalinkHash = hash;
+    document.querySelectorAll("#chat .is-permalink-target").forEach((el) => {
+        el.classList.remove("is-permalink-target");
+    });
+    userHasScrolledUp = true;
+    target.scrollIntoView({ behavior: "smooth", block: "center" });
+    target.classList.add("is-permalink-target");
+    if (target._permalinkTimer) clearTimeout(target._permalinkTimer);
+    target._permalinkTimer = setTimeout(() => {
+        target.classList.remove("is-permalink-target");
+        target._permalinkTimer = null;
+    }, 2500);
+    return true;
+}
+
+window.addEventListener("hashchange", () => {
+    lastScrolledPermalinkHash = null;
+    scrollToPermalinkHash(true);
+});
+
+window.scrollToPermalinkHash = scrollToPermalinkHash;
+
+// =========================================================================
+// In-Room Search: filter & step through messages currently rendered in #chat
+// =========================================================================
+
+function clearRoomSearchHighlights() {
+    document.querySelectorAll("#chat .is-search-match, #chat .is-search-current").forEach((el) => {
+        el.classList.remove("is-search-match", "is-search-current");
+    });
+    roomSearchMatches = [];
+    roomSearchIndex = -1;
+}
+
+function updateRoomSearchCount(query) {
+    const countEl = document.getElementById("room-search-count");
+    const prevBtn = document.getElementById("room-search-prev");
+    const nextBtn = document.getElementById("room-search-next");
+    const hasQuery = Boolean(String(query || "").trim());
+    if (countEl) {
+        if (!hasQuery) {
+            countEl.textContent = "";
+        } else if (roomSearchMatches.length === 0) {
+            countEl.textContent = "No matches";
+        } else {
+            countEl.textContent = `${roomSearchIndex + 1} / ${roomSearchMatches.length}`;
+        }
+    }
+    const noMatches = roomSearchMatches.length === 0;
+    if (prevBtn) prevBtn.disabled = noMatches;
+    if (nextBtn) nextBtn.disabled = noMatches;
+}
+
+function focusRoomSearchMatch(index, query) {
+    document.querySelectorAll("#chat .is-search-current").forEach((el) => {
+        el.classList.remove("is-search-current");
+    });
+    if (roomSearchMatches.length === 0) {
+        roomSearchIndex = -1;
+        updateRoomSearchCount(query);
+        return;
+    }
+    const len = roomSearchMatches.length;
+    roomSearchIndex = ((index % len) + len) % len;
+    const current = roomSearchMatches[roomSearchIndex];
+    current.classList.add("is-search-current");
+    userHasScrolledUp = true;
+    current.scrollIntoView({ behavior: "smooth", block: "center" });
+    updateRoomSearchCount(query);
+}
+
+function searchableMessageText(wrapper) {
+    const parts = wrapper.querySelectorAll(":scope > .message-content, :scope > .message-body, :scope > .message-thinking");
+    if (parts.length) {
+        return Array.from(parts).map((el) => el.textContent || "").join(" ");
+    }
+    return wrapper.textContent || "";
+}
+
+function runRoomSearch(query) {
+    const input = document.getElementById("room-search-input");
+    const raw = query !== undefined ? query : (input ? input.value : "");
+    const needle = String(raw || "").trim().toLowerCase();
+    clearRoomSearchHighlights();
+    if (!needle) {
+        updateRoomSearchCount("");
+        return;
+    }
+    const wrappers = document.querySelectorAll("#chat > .message-wrapper");
+    wrappers.forEach((wrapper) => {
+        const text = searchableMessageText(wrapper).toLowerCase();
+        if (text.includes(needle)) {
+            wrapper.classList.add("is-search-match");
+            roomSearchMatches.push(wrapper);
+        }
+    });
+    if (roomSearchMatches.length > 0) {
+        focusRoomSearchMatch(0, needle);
+    } else {
+        updateRoomSearchCount(needle);
+    }
+}
+
+function stepRoomSearch(delta) {
+    const input = document.getElementById("room-search-input");
+    const query = input ? input.value : "";
+    roomSearchMatches = roomSearchMatches.filter((el) => el.isConnected);
+    if (roomSearchMatches.length === 0) {
+        if (query.trim()) runRoomSearch(query);
+        else updateRoomSearchCount("");
+        return;
+    }
+    focusRoomSearchMatch(roomSearchIndex + (delta || 1), query);
+}
+
+function openRoomSearch() {
+    const bar = document.getElementById("room-search-bar");
+    const input = document.getElementById("room-search-input");
+    if (!bar) return;
+    bar.hidden = false;
+    if (input) {
+        input.focus();
+        input.select();
+        if (input.value.trim()) {
+            runRoomSearch(input.value);
+        } else {
+            updateRoomSearchCount("");
+        }
+    }
+}
+
+function closeRoomSearch() {
+    const bar = document.getElementById("room-search-bar");
+    if (bar) bar.hidden = true;
+    clearRoomSearchHighlights();
+    updateRoomSearchCount("");
+    const trigger = document.getElementById("room-search-btn");
+    if (trigger && trigger.isConnected) trigger.focus();
+}
+
+(function bindRoomSearchInput() {
+    const input = document.getElementById("room-search-input");
+    if (!input || input.dataset.searchBound) return;
+    input.dataset.searchBound = "1";
+    input.addEventListener("input", () => runRoomSearch(input.value));
+    input.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+            event.preventDefault();
+            stepRoomSearch(event.shiftKey ? -1 : 1);
+        } else if (event.key === "Escape") {
+            event.preventDefault();
+            closeRoomSearch();
+        }
+    });
+})();
+
+window.openRoomSearch = openRoomSearch;
+window.closeRoomSearch = closeRoomSearch;
+window.runRoomSearch = runRoomSearch;
+window.stepRoomSearch = stepRoomSearch;

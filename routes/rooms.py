@@ -21,9 +21,24 @@ from sqlalchemy.exc import IntegrityError
 
 import activity_gallery
 import auth
-from models import ActivityState, Message, Room, Sandbox, UserSession, db
+from models import (
+    ActivityState,
+    Attachment,
+    Message,
+    Room,
+    Sandbox,
+    UserSession,
+    db,
+    epoch_now,
+)
 from routes import DEPS
-from blob_store import copy_attachments, delete_room_attachments
+from blob_store import (
+    ATTACHMENT_LINK,
+    attachment_json,
+    copy_attachments,
+    delete_room_attachments,
+    format_size,
+)
 from throttle import Throttle, client_ip, too_many
 from tools.loop import bounded_detail, trail_lines
 import chain
@@ -321,19 +336,20 @@ def create_room_api():
 FORK_THROTTLE = Throttle("OPENCOMPLETION_FORK_LIMIT", default=(10, 600))
 
 
-def fork_conversation(source_room, up_to=None, rows=None, **origin):
+def fork_conversation(source_room, up_to=None, rows=None, allow_shared=False, **origin):
     """A new room holding a copy of `source_room`'s messages, in order,
     through message `up_to` (every message when None). `rows`, a Message
     query, copies those instead of what the room shows now (an earlier
     version: fork_from_version) & `origin` says so in the fork's chain
-    event. JSON response."""
+    event. `allow_shared=True` skips `room_access_denied` for verified
+    unlisted share links (`/api/share/<token>/fork`). JSON response."""
     user = auth.get_current_user()
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         data = {}
     make_private = data.get("private") is True
 
-    if room_access_denied(source_room, user):
+    if not allow_shared and room_access_denied(source_room, user):
         return jsonify({"error": "Room not found"}), 404
     if make_private and not user:
         return (
@@ -366,6 +382,10 @@ def fork_conversation(source_room, up_to=None, rows=None, **origin):
     new_room.is_private = make_private
     auth.mark_new_room(new_room, user)
     new_room.forked_from_id = source_room.id
+    # A fork keeps the source room's brief, and always starts unshared.
+    new_room.instructions = source_room.instructions
+    new_room.share_token = None
+    new_room.share_created_at = None
     db.session.add(new_room)
     db.session.commit()
 
@@ -549,6 +569,185 @@ def may_retitle(room, user):
 
 # A title someone types: one line, as long as our column holds.
 TITLE_MAX = 128
+# Maximum length for a room's custom instructions ("Room Brief").
+BRIEF_MAX = 8000
+
+
+@bp.route("/api/rooms/<int:room_id>/instructions", methods=["GET"])
+def get_room_instructions(room_id):
+    """Read a room's custom brief alongside the server's base guidance."""
+    user = auth.get_current_user()
+    room = db.session.get(Room, room_id)
+    if not room or room_access_denied(room, user):
+        return jsonify({"error": "Room not found"}), 404
+    base_guidance = DEPS.get("base_guidance")
+    if callable(base_guidance):
+        base_guidance = base_guidance()
+    return jsonify(
+        {
+            "instructions": room.instructions or "",
+            "base_guidance": base_guidance or "",
+            "can_edit": may_retitle(room, user),
+        }
+    )
+
+
+@bp.route("/api/rooms/<int:room_id>/instructions", methods=["POST"])
+def set_room_instructions(room_id):
+    """Update or clear a room's custom brief ({"instructions": str | null})."""
+    user = auth.get_current_user()
+    room = db.session.get(Room, room_id)
+    if not room or room_access_denied(room, user):
+        return jsonify({"error": "Room not found"}), 404
+    if not may_retitle(room, user):
+        return jsonify({"error": "Only the owner can edit this room's brief"}), 403
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Instructions must be a string or null"}), 400
+    raw = data.get("instructions")
+    if raw is not None and not isinstance(raw, str):
+        return jsonify({"error": "Instructions must be a string or null"}), 400
+    cleaned = raw.strip() if isinstance(raw, str) else ""
+    if len(cleaned) > BRIEF_MAX:
+        return (
+            jsonify({"error": f"Room brief is limited to {BRIEF_MAX} characters"}),
+            400,
+        )
+
+    room.instructions = cleaned or None
+    db.session.commit()
+
+    actor = user.display_name if user else "guest"
+    chain.append(
+        room.id,
+        room.name,
+        "room_instructions",
+        instructionsSha256=chain.sha256_text(room.instructions),
+        by=actor,
+        byUserId=user.id if user else None,
+    )
+
+    socketio = current_app.extensions.get("socketio")
+    if socketio is not None:
+        socketio.emit(
+            "room_instructions_updated",
+            {
+                "room_id": room.id,
+                "room_name": room.name,
+                "instructions": room.instructions or "",
+                "by": actor,
+            },
+            room=room.name,
+        )
+
+    return jsonify({"instructions": room.instructions or ""})
+
+
+# Acceptable characters for an unlisted share token (URL-safe base64 / slugs).
+SHARE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _room_by_share_token(token):
+    """Return the Room matching an active unlisted share token, or None."""
+    if not isinstance(token, str) or not SHARE_TOKEN_RE.fullmatch(token):
+        return None
+    return Room.query.filter_by(share_token=token).first()
+
+
+def _share_payload(room):
+    token = room.share_token
+    return {
+        "shared": bool(token),
+        "token": token,
+        "url": f"/s/{token}" if token else None,
+        "created_at": room.share_created_at,
+    }
+
+
+@bp.route("/api/rooms/<int:room_id>/share", methods=["GET"])
+def get_room_share(room_id):
+    """Inspect a room's unlisted read-only share link status."""
+    user = auth.get_current_user()
+    room = db.session.get(Room, room_id)
+    if not room or room_access_denied(room, user):
+        return jsonify({"error": "Room not found"}), 404
+    if not auth.may_remove(room, user):
+        return (
+            jsonify({"error": "Only the owner can manage share links for this room"}),
+            403,
+        )
+    return jsonify(_share_payload(room))
+
+
+@bp.route("/api/rooms/<int:room_id>/share", methods=["POST"])
+def create_room_share(room_id):
+    """Enable or rotate a room's unlisted read-only share link."""
+    user = auth.get_current_user()
+    room = db.session.get(Room, room_id)
+    if not room or room_access_denied(room, user):
+        return jsonify({"error": "Room not found"}), 404
+    if not auth.may_remove(room, user):
+        return (
+            jsonify({"error": "Only the owner can manage share links for this room"}),
+            403,
+        )
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        data = {}
+    regenerate = data.get("regenerate") is True
+    had_token = bool(room.share_token)
+
+    if not had_token or regenerate:
+        token = secrets.token_urlsafe(24)
+        while Room.query.filter_by(share_token=token).first() is not None:
+            token = secrets.token_urlsafe(24)
+        room.share_token = token
+        room.share_created_at = epoch_now()
+        db.session.commit()
+
+        actor = user.display_name if user else "guest"
+        chain.append(
+            room.id,
+            room.name,
+            "room_share",
+            action="rotated" if had_token else "enabled",
+            by=actor,
+            byUserId=user.id if user else None,
+        )
+
+    return jsonify(_share_payload(room))
+
+
+@bp.route("/api/rooms/<int:room_id>/share", methods=["DELETE"])
+def revoke_room_share(room_id):
+    """Revoke a room's unlisted share link so existing URLs immediately 404."""
+    user = auth.get_current_user()
+    room = db.session.get(Room, room_id)
+    if not room or room_access_denied(room, user):
+        return jsonify({"error": "Room not found"}), 404
+    if not auth.may_remove(room, user):
+        return (
+            jsonify({"error": "Only the owner can manage share links for this room"}),
+            403,
+        )
+
+    room.share_token = None
+    room.share_created_at = None
+    db.session.commit()
+
+    actor = user.display_name if user else "guest"
+    chain.append(
+        room.id,
+        room.name,
+        "room_share",
+        action="revoked",
+        by=actor,
+        byUserId=user.id if user else None,
+    )
+
+    return jsonify(_share_payload(room))
 
 
 @bp.route("/api/rooms/<int:room_id>/title", methods=["POST"])
@@ -753,19 +952,15 @@ def room_chain_proof(room_id, event_hash):
     return jsonify(proved)
 
 
-@bp.route("/download_chat_history", methods=["GET"])
-def download_chat_history():
-    room_name = request.args.get("room_name")
-    room = Room.query.filter_by(name=room_name).first()
+def _build_transcript_json(room):
+    """Build the Merkle-backed `opencompletion-transcript/1` dict for `room`.
 
-    # A private room answers 404 like a missing one: its name stays secret.
-    if not room or room_access_denied(room, auth.get_current_user()):
-        return jsonify({"error": "Room not found"}), 404
-
+    Returns `(transcript, None)` on success, or `(None, (error, status))`
+    when the room has no exportable messages. Shared by
+    `/download_chat_history` and `/s/<token>/download`."""
     messages = Message.visible(room.id).order_by(Message.id).all()
-
     if not messages:
-        return jsonify({"error": "No messages found"}), 404
+        return None, ("No messages found", 404)
 
     # One document: the room, its chain's root, & each message with its
     # tool calls (what a reply was based on) & its chain block (its event
@@ -774,11 +969,12 @@ def download_chat_history():
     # (chain.verify_message). A message's chain is null when not chained.
     proved = chain.evidence(room)
     proofs = (proved or {}).get("messages", {})
+    system_users = DEPS.get("system_users") or ()
     chat_history = [
         {
             "id": message.id,
             "username": message.username,
-            "role": "assistant" if message.username in DEPS["system_users"] else "user",
+            "role": "assistant" if message.username in system_users else "user",
             "content": message.content,
             **({"tools": _trail(message, room.name)} if message.tool_trail else {}),
             "chain": proofs.get(message.id),
@@ -787,11 +983,15 @@ def download_chat_history():
         if not message.is_base64_image()
     ]
     if not chat_history:
-        return jsonify({"error": "No valid messages found"}), 404
+        return None, ("No valid messages found", 404)
+
+    room_info = {"id": room.id, "name": room.name, "title": room.title}
+    if room.instructions:
+        room_info["instructions"] = room.instructions
 
     transcript = {
         "$schema": "opencompletion-transcript/1",
-        "room": {"id": room.id, "name": room.name, "title": room.title},
+        "room": room_info,
         "chain": proved
         and {
             "chain": proved["chain"],
@@ -802,37 +1002,27 @@ def download_chat_history():
         },
         "messages": chat_history,
     }
-    response = Response(
-        response=json.dumps(transcript, indent=2, ensure_ascii=False),
-        status=200,
-        mimetype="application/json",
-    )
-    response.headers["Content-Disposition"] = download_as(room, ".json")
-    return response
+    return transcript, None
 
 
-@bp.route("/download_chat_history_md", methods=["GET"])
-def download_chat_history_md():
-    room_name = request.args.get("room_name")
-    room = Room.query.filter_by(name=room_name).first()
+def _build_transcript_md(room):
+    """Build the Markdown transcript string for `room`.
 
-    # A private room answers 404 like a missing one: its name stays secret.
-    if not room or room_access_denied(room, auth.get_current_user()):
-        return jsonify({"error": "Room not found"}), 404
-
+    Returns `(markdown_content, None)` on success, or
+    `(None, (error, status))` when the room has no exportable messages.
+    Shared by `/download_chat_history_md` and `/s/<token>/download`."""
     messages = Message.visible(room.id).order_by(Message.id).all()
-
     if not messages:
-        return jsonify({"error": "No messages found"}), 404
+        return None, ("No messages found", 404)
 
-    # Access system users from the existing context
     chat_history_md = []
     toc = []
     proved = chain.evidence(room) or {}
     proofs = proved.get("messages", {})
+    system_users = DEPS.get("system_users") or ()
     for index, message in enumerate(messages):
-        if not message.is_base64_image():  # Correctly call the method
-            role = "System" if message.username in DEPS["system_users"] else "User"
+        if not message.is_base64_image():
+            role = "System" if message.username in system_users else "User"
             header = f"### {role}: {message.username} (Turn {index + 1})"
             toc.append(
                 f"- [{role}: {message.username} (Turn {index + 1})](#{role.lower()}-{message.username.lower().replace(' ', '-')}-turn-{index + 1})"
@@ -857,10 +1047,14 @@ def download_chat_history_md():
             )
 
     if not chat_history_md:
-        return jsonify({"error": "No valid messages found"}), 404
+        return None, ("No valid messages found", 404)
+
+    brief_block = ""
+    if room.instructions:
+        brief_block = f"\n**Room brief:**\n\n{room.instructions}\n"
 
     markdown_content = (
-        f"# Chat History for {room.name}\n\n## Table of Contents\n"
+        f"# Chat History for {room.name}\n{brief_block}\n## Table of Contents\n"
         + "\n".join(toc)
         + "\n\n"
         + "\n".join(chat_history_md)
@@ -877,9 +1071,225 @@ def download_chat_history_md():
             "& the whole chain at "
             f"`/api/rooms/{room.id}/chain.jsonl`.\n"
         )
+    return markdown_content, None
+
+
+def _json_transcript_response(room, transcript):
+    response = Response(
+        response=json.dumps(transcript, indent=2, ensure_ascii=False),
+        status=200,
+        mimetype="application/json",
+    )
+    response.headers["Content-Disposition"] = download_as(room, ".json")
+    return response
+
+
+def _md_transcript_response(room, markdown_content):
     response = Response(response=markdown_content, status=200, mimetype="text/markdown")
     response.headers["Content-Disposition"] = download_as(room, ".md")
     return response
+
+
+@bp.route("/download_chat_history", methods=["GET"])
+def download_chat_history():
+    room_name = request.args.get("room_name")
+    room = Room.query.filter_by(name=room_name).first()
+
+    # A private room answers 404 like a missing one: its name stays secret.
+    if not room or room_access_denied(room, auth.get_current_user()):
+        return jsonify({"error": "Room not found"}), 404
+
+    transcript, err = _build_transcript_json(room)
+    if err:
+        return jsonify({"error": err[0]}), err[1]
+    return _json_transcript_response(room, transcript)
+
+
+@bp.route("/download_chat_history_md", methods=["GET"])
+def download_chat_history_md():
+    room_name = request.args.get("room_name")
+    room = Room.query.filter_by(name=room_name).first()
+
+    # A private room answers 404 like a missing one: its name stays secret.
+    if not room or room_access_denied(room, auth.get_current_user()):
+        return jsonify({"error": "Room not found"}), 404
+
+    markdown_content, err = _build_transcript_md(room)
+    if err:
+        return jsonify({"error": err[0]}), err[1]
+    return _md_transcript_response(room, markdown_content)
+
+
+def _rewrite_shared_attachment_links(text, token, allowed_ids):
+    """Rewrite `/attachments/<public_id>/` links belonging to this shared room
+    to `/s/<token>/attachments/<public_id>/` so viewers can open its files."""
+    if not text or not allowed_ids:
+        return text
+    encoded_token = quote(token, safe="")
+
+    def _replace(match):
+        public_id = match.group(1)
+        if public_id in allowed_ids:
+            return f"/s/{encoded_token}/attachments/{public_id}/"
+        return match.group(0)
+
+    return ATTACHMENT_LINK.sub(_replace, text)
+
+
+def _rewrite_shared_value(value, token, allowed_ids):
+    if isinstance(value, str):
+        return _rewrite_shared_attachment_links(value, token, allowed_ids)
+    if isinstance(value, list):
+        return [_rewrite_shared_value(item, token, allowed_ids) for item in value]
+    if isinstance(value, dict):
+        return {
+            k: _rewrite_shared_value(v, token, allowed_ids) for k, v in value.items()
+        }
+    return value
+
+
+@bp.route("/s/<token>", methods=["GET"])
+def view_shared_room(token):
+    """Read-only unlisted snapshot of a room shared via `/s/<token>`."""
+    room = _room_by_share_token(token)
+    if room is None:
+        return (
+            render_template(
+                "not_found.html",
+                heading="This shared link is no longer available",
+                detail="The link may be wrong or its owner may have revoked it.",
+            ),
+            404,
+        )
+
+    user = auth.get_current_user()
+    messages = Message.visible(room.id).order_by(Message.id).all()
+    attachments = (
+        Attachment.query.filter_by(room_id=room.id)
+        .order_by(Attachment.id.desc())
+        .limit(200)
+        .all()
+    )
+    allowed_ids = {
+        pid
+        for (pid,) in db.session.query(Attachment.public_id).filter_by(room_id=room.id)
+    }
+    encoded_token = quote(token, safe="")
+
+    proved = chain.evidence(room)
+    proofs = (proved or {}).get("messages", {})
+    system_users = DEPS.get("system_users") or ()
+
+    rendered_messages = []
+    for msg in messages:
+        if msg.is_base64_image():
+            continue
+        tools = (
+            _rewrite_shared_value(_trail(msg, room.name), token, allowed_ids)
+            if msg.tool_trail
+            else []
+        )
+        rendered_messages.append(
+            {
+                "id": msg.id,
+                "username": msg.username,
+                "role": "assistant" if msg.username in system_users else "user",
+                "from_model": msg.username in system_users and msg.username != "system",
+                "content": _rewrite_shared_attachment_links(
+                    msg.content, token, allowed_ids
+                ),
+                "thinking": msg.thinking or "",
+                "tools": tools,
+                "created_at": msg.created_at,
+                "chain": proofs.get(msg.id),
+            }
+        )
+
+    shared_attachments = []
+    for a in attachments:
+        info = attachment_json(a)
+        info["url"] = (
+            f"/s/{encoded_token}/attachments/{a.public_id}/{quote(a.filename)}"
+        )
+        info["markdown"] = _rewrite_shared_attachment_links(
+            info["markdown"], token, allowed_ids
+        )
+        info["uploaded_by"] = a.username
+        info["size_label"] = format_size(a.size)
+        info["created_at"] = a.created_at.isoformat() if a.created_at else None
+        shared_attachments.append(info)
+
+    chain_info = (
+        {
+            "chain": proved["chain"],
+            "root": proved["root"],
+            "uptoSeq": proved["uptoSeq"],
+            "rule": proved["rule"],
+        }
+        if proved
+        else None
+    )
+    room_title = room.title or room.name
+    shared_data = {
+        "token": token,
+        "signed_in": bool(user),
+        "room": {
+            "id": room.id,
+            "name": room.name,
+            "title": room_title,
+            "instructions": room.instructions or "",
+            "share_created_at": room.share_created_at,
+        },
+        "chain": chain_info,
+        "download_url": f"/s/{encoded_token}/download?format=json",
+        "download_json_url": f"/s/{encoded_token}/download?format=json",
+        "download_md_url": f"/s/{encoded_token}/download?format=md",
+        "fork_url": f"/api/share/{encoded_token}/fork",
+        "messages": rendered_messages,
+        "attachments": shared_attachments,
+    }
+    return render_template(
+        "shared_room.html",
+        user=user,
+        room=room,
+        room_title=room_title,
+        share_token=token,
+        message_count=len(rendered_messages),
+        rendered_messages=rendered_messages,
+        shared_attachments=shared_attachments,
+        chain_root=chain_info["root"] if chain_info else None,
+        shared_data=shared_data,
+    )
+
+
+@bp.route("/s/<token>/download", methods=["GET"])
+def download_shared_room(token):
+    """Download a Merkle-backed JSON or Markdown transcript of a shared room."""
+    room = _room_by_share_token(token)
+    if room is None:
+        return jsonify({"error": "Shared room not found"}), 404
+
+    fmt = (request.args.get("format") or "json").strip().lower()
+    if fmt in ("md", "markdown"):
+        markdown_content, err = _build_transcript_md(room)
+        if err:
+            return jsonify({"error": err[0]}), err[1]
+        return _md_transcript_response(room, markdown_content)
+    if fmt == "json":
+        transcript, err = _build_transcript_json(room)
+        if err:
+            return jsonify({"error": err[0]}), err[1]
+        return _json_transcript_response(room, transcript)
+    return jsonify({"error": "Unsupported format; use json or md"}), 400
+
+
+@bp.route("/api/share/<token>/fork", methods=["POST"])
+def fork_shared_room(token):
+    """Fork a room from its unlisted share link (body: {"private": bool})."""
+    room = _room_by_share_token(token)
+    if room is None:
+        return jsonify({"error": "Shared room not found"}), 404
+    return fork_conversation(room, allow_shared=True, fromShare=True)
 
 
 @bp.route("/search")

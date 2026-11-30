@@ -3,17 +3,38 @@
 {% block title %}{{ current_room.title if current_room and current_room.title else room_name }} - {{ brand_name }}{% endblock %}
 
 {% block content %}
+{%- set _can_edit_brief = current_room and (may_retitle_room(current_room, user) if may_retitle_room is defined else ((user and current_room.owner_id and current_room.owner_id == user.id) or (not current_room.is_private and not current_room.owner_id))) -%}
 
     <main id="chat-container" class="chat-main">
-        <!-- Top bar: our room's title, plus drawer toggles on phones -->
-        <div class="chat-topbar">
-            <button type="button" class="icon-btn drawer-toggle" onclick="openDrawer('rooms')" aria-label="Chats & site menu">☰</button>
-            <h1 id="chat-title" class="chat-title" title="{{ room_name }}">{{ current_room.title if current_room and current_room.title else room_name }}</h1>
-            <span class="chat-mode">
-                {% if current_room and current_room.is_private %}🔒 Solo{% else %}<svg class="sidebar-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 20v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9.5 10a4 4 0 1 0 0-8 4 4 0 0 0 0 8M22 20v-2a4 4 0 0 0-3-3.9M16 2.1a4 4 0 0 1 0 7.8"/></svg> Chatroom{% endif %}
-            </span>
-            <button type="button" class="icon-btn drawer-toggle" onclick="openDrawer('controls')" aria-label="Room controls">⚙</button>
-        </div>
+        <!-- Top bar & collapsible search share row 1 so #chat stays row 2 (1fr) -->
+        <header class="chat-header">
+            <div class="chat-topbar">
+                <button type="button" class="icon-btn drawer-toggle" onclick="openDrawer('rooms')" aria-label="Chats & site menu">☰</button>
+                <h1 id="chat-title" class="chat-title" title="{{ room_name }}">{{ current_room.title if current_room and current_room.title else room_name }}</h1>
+                <div class="chat-topbar-actions">
+                    <button type="button" id="room-brief-pill" class="room-brief-pill" onclick="openBriefEditor()" title="Room brief: custom instructions for models in this room" aria-label="Room brief"{% if not (current_room and current_room.instructions) %} hidden{% endif %}>Brief</button>
+                    <span class="chat-mode">
+                        {% if current_room and current_room.is_private %}🔒 Solo{% else %}<svg class="sidebar-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 20v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9.5 10a4 4 0 1 0 0-8 4 4 0 0 0 0 8M22 20v-2a4 4 0 0 0-3-3.9M16 2.1a4 4 0 0 1 0 7.8"/></svg> Chatroom{% endif %}
+                    </span>
+                    <button type="button" id="room-files-btn" class="icon-btn topbar-action-btn" onclick="openFilesDrawer()" title="Room files" aria-label="Room files">
+                        <svg class="sidebar-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                    </button>
+                    <button type="button" id="room-search-btn" class="icon-btn topbar-action-btn" onclick="openRoomSearch()" title="Search in room" aria-label="Search in room">
+                        <svg class="sidebar-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+                    </button>
+                </div>
+                <button type="button" class="icon-btn drawer-toggle" onclick="openDrawer('controls')" aria-label="Room controls">⚙</button>
+            </div>
+            <div id="room-search-bar" class="room-search-bar" role="search" hidden>
+                <input type="search" id="room-search-input" class="form-input" placeholder="Search messages in this room…" aria-label="Search messages">
+                <span id="room-search-count" class="room-search-count" aria-live="polite"></span>
+                <div class="room-search-nav">
+                    <button type="button" id="room-search-prev" class="icon-btn" onclick="stepRoomSearch(-1)" aria-label="Previous match" title="Previous match (Shift+Enter)">↑</button>
+                    <button type="button" id="room-search-next" class="icon-btn" onclick="stepRoomSearch(1)" aria-label="Next match" title="Next match (Enter)">↓</button>
+                    <button type="button" id="room-search-close" class="icon-btn" onclick="closeRoomSearch()" aria-label="Close search" title="Close search (Escape)">×</button>
+                </div>
+            </div>
+        </header>
 
         <!-- Chat area where messages will be displayed -->
         <div id="chat"></div>
@@ -31,6 +52,7 @@
 
         <!-- Our composer, the same one our home page uses -->
         <form id="message-form" class="composer chat-composer" data-max-upload="{{ max_upload_bytes }}">
+            <div id="compare-models-bar" class="compare-models-bar" hidden></div>
             <label class="visually-hidden" for="message">Message</label>
             <textarea id="message" rows="1" placeholder="Message, or type /help"></textarea>
             <div class="composer-bar">
@@ -88,7 +110,51 @@
             <a href="/verify">Verify a JSON download</a> in your browser.
         </p>
 
+        <div class="button-stack utility-quick-actions">
+            <button type="button" id="inline-verify-btn" class="btn btn-secondary btn-block" onclick="openVerifyChainModal()">Verify chain in browser</button>
+            <button type="button" id="utility-files-btn" class="btn btn-secondary btn-block" onclick="openFilesDrawer()">Room files</button>
+        </div>
+
+        <section id="room-brief-section" class="room-brief-section">
+            <details id="room-brief-details" class="room-brief-details">
+                <summary>Room brief</summary>
+                <div class="room-brief-body">
+                    <details class="room-base-guidance-fold">
+                        <summary>Base guidance</summary>
+                        <p id="room-base-guidance" class="form-hint"></p>
+                    </details>
+                    <label for="room-brief-input">Custom instructions</label>
+                    <textarea id="room-brief-input" class="form-input" rows="4" maxlength="8000" placeholder="Custom instructions for models in this room (follows forks)…"{% if not _can_edit_brief %} disabled{% endif %}>{{ (current_room.instructions or '') if current_room else '' }}</textarea>
+                    <p class="form-hint">Shared with everyone in this room</p>
+                    <div id="room-brief-actions" class="button-row"{% if not _can_edit_brief %} hidden{% endif %}>
+                        <button type="button" id="room-brief-save-btn" class="btn" onclick="saveRoomBrief()">Save</button>
+                        <button type="button" id="room-brief-clear-btn" class="btn btn-secondary" onclick="clearRoomBrief()">Clear</button>
+                    </div>
+                </div>
+            </details>
+        </section>
+
+        {% if current_room and may_remove_room(current_room, user) %}
+        <section id="room-share-section" class="room-share-section">
+            <h3>Read-only link</h3>
+            <div id="room-share-empty"{% if current_room.share_token %} hidden{% endif %}>
+                <button type="button" id="room-share-create-btn" class="btn btn-secondary btn-block" onclick="createShareLink()">Create read-only link</button>
+                <p class="form-hint">Anyone with this unlisted link can read this room without signing in.</p>
+            </div>
+            <div id="room-share-active"{% if not current_room.share_token %} hidden{% endif %}>
+                <label class="visually-hidden" for="room-share-url">Read-only share link</label>
+                <input type="text" id="room-share-url" class="form-input" readonly value="">
+                <div class="button-row">
+                    <button type="button" id="room-share-copy-btn" class="btn" onclick="copyShareLink()">Copy</button>
+                    <button type="button" id="room-share-rotate-btn" class="btn btn-secondary" onclick="rotateShareLink()">Rotate</button>
+                    <button type="button" id="room-share-revoke-btn" class="btn btn-danger" onclick="revokeShareLink()">Revoke</button>
+                </div>
+            </div>
+        </section>
+        {% endif %}
+
         <div class="button-stack">
+            <button type="button" id="compare-btn" class="btn btn-secondary btn-block btn-toggle" data-on="false" onclick="toggleComparePicker()" title="Ask up to 3 models to answer your next message side-by-side">Compare models</button>
             <button type="button" id="auto-play-tts-btn" class="btn btn-secondary btn-block btn-toggle" data-on="false" onclick="toggleAutoPlayTTS()">Read replies aloud</button>
             <button type="button" id="thinking-btn" class="btn btn-secondary btn-block btn-toggle" data-on="true" onclick="toggleThinking()">Disable thinking</button>
             <button type="button" id="bare-btn" class="btn btn-secondary btn-block btn-toggle" data-on="false" onclick="toggleBare()" title="Replies read only the conversation: no tools, no system prompt, no follow-ups. For small models.">Bare replies</button>
@@ -142,7 +208,11 @@
         roomId: {{ current_room.id|tojson if current_room else 'null' }},
         anyoneMayRetitle: {{ 'true' if current_room and not current_room.is_private and not current_room.owner_id else 'false' }},
         // This browser may archive or delete it (auth.may_remove)
-        mayRemove: {{ 'true' if current_room and may_remove_room(current_room, user) else 'false' }}
+        mayRemove: {{ 'true' if current_room and may_remove_room(current_room, user) else 'false' }},
+        instructions: {{ (current_room.instructions or '')|tojson if current_room else '""' }},
+        canEditBrief: {{ 'true' if _can_edit_brief else 'false' }},
+        shareToken: {{ (current_room.share_token if current_room and may_remove_room(current_room, user) else none)|tojson }},
+        baseGuidance: {{ (base_guidance or '')|tojson }}
     };
 </script>
 <script src="{{ url_for('static', filename='js/composer.js') }}"></script>
@@ -154,6 +224,7 @@
 <script src="{{ url_for('static', filename='js/chat/6-code.js') }}"></script>
 <script src="{{ url_for('static', filename='js/chat/7-activities.js') }}"></script>
 <script src="{{ url_for('static', filename='js/chat/8-tools.js') }}"></script>
+<script src="{{ url_for('static', filename='js/chat/9-workbench.js') }}"></script>
 <script>
     // Every handler is attached: connect & join our room.
     startChat();
