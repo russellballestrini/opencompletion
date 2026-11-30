@@ -2,6 +2,30 @@
 // Part of chat.html's script, split by concern; files load in order &
 // share globals (see templates/chat.html). Config comes from CHAT_CONFIG.
 
+// Bounded TTS audio cache: evict oldest entry and revoke any Blob URL past limit.
+const MAX_AUDIO_CACHE = 25;
+let pendingManualTTSCancel = null;
+
+function setAudioCache(key, entry) {
+    if (Object.hasOwn(audioCache, key)) {
+        const existing = audioCache[key];
+        if (existing && existing.blobUrl && existing.blobUrl !== (entry && entry.blobUrl)) {
+            URL.revokeObjectURL(existing.blobUrl);
+        }
+        delete audioCache[key];
+    }
+    audioCache[key] = entry;
+    const keys = Object.keys(audioCache);
+    while (keys.length > MAX_AUDIO_CACHE) {
+        const oldest = keys.shift();
+        const evicted = audioCache[oldest];
+        if (evicted && evicted.blobUrl) {
+            URL.revokeObjectURL(evicted.blobUrl);
+        }
+        delete audioCache[oldest];
+    }
+}
+
 // Attach one-shot Blob URL revocation to an Audio element.
 function trackAudioBlobUrl(audio, url) {
     if (!audio || !url) return;
@@ -76,6 +100,7 @@ async function fetchTTSStreaming(cleanText, model, voice, signal) {
     };
     const audio = new Audio(audioUrl);
     audio.playbackRate = 0.9;
+    audio._revokeUrl = revokeMediaUrl;
     let autoStarted = false;
     audio.addEventListener('play', () => { autoStarted = true; }, { once: true });
     console.log(`TTS streaming: MediaSource created, readyState=${mediaSource.readyState}`);
@@ -422,7 +447,7 @@ async function* sseEvents(reader) {
     while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        buf += decoder.decode(value, { stream: true });
+        buf = (buf + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
         let nl;
         while ((nl = buf.indexOf("\n\n")) >= 0) {
             const block = buf.slice(0, nl);
@@ -494,6 +519,7 @@ async function fetchTTSStreamingSSE(cleanText, model, voice, signal) {
     };
     const audio = new Audio(blobUrl);
     audio.playbackRate = 0.9;
+    audio._revokeUrl = revokeMediaUrl;
     let autoStarted = false;
     audio.addEventListener("play", () => { autoStarted = true; }, { once: true });
 
@@ -638,29 +664,64 @@ async function speakText(text, playButton, messageId) {
             return;
         }
 
+        // Cancel any previous in-flight manual TTS fetch before starting a new one
+        if (pendingManualTTSCancel) {
+            const prevCancel = pendingManualTTSCancel;
+            pendingManualTTSCancel = null;
+            prevCancel();
+        }
+
         // Set button to streaming state
         playButton.textContent = "Loading";
         playButton.classList.add("tts-loading");
         playButton.disabled = true;
 
+        const controller = new AbortController();
+        const signal = controller.signal;
+        const cancelPending = () => {
+            controller.abort();
+            playButton.classList.remove("tts-loading");
+            playButton.textContent = "Play";
+            playButton.disabled = false;
+        };
+        pendingManualTTSCancel = cancelPending;
+
         // F5: SSE gives per-sentence timing so the glow lights live during read.
         if (model === 'tts-1-f5') {
-            const result = await fetchTTSStreamingSSE(cleanText, model, voice);
+            const result = await fetchTTSStreamingSSE(cleanText, model, voice, signal);
+            if (pendingManualTTSCancel === cancelPending) pendingManualTTSCancel = null;
             const audio = result.audio;
+            if (signal.aborted) {
+                audio.pause();
+                if (audio._revokeUrl) audio._revokeUrl();
+                return;
+            }
+            audio._abort = () => controller.abort();
+            if (!audio._revokeUrl && result.blobUrl) trackAudioBlobUrl(audio, result.blobUrl);
             playButton.classList.remove("tts-loading");
             playButton.disabled = false;
             takeOver(audio, result.sentences);
             toggleAudioPlayback(audio, playButton);
             result.streamingComplete.then(({ blob }) => {
-                audioCache[cacheKey] = { blob, sentences: result.sentences };
+                setAudioCache(cacheKey, { blob, sentences: result.sentences });
                 enableDownloadButton(messageId, playButton, blob, voice);
-            }).catch(e => console.error("TTS SSE completion error:", e));
+            }).catch(e => {
+                if (e && e.name !== 'AbortError') console.error("TTS SSE completion error:", e);
+            });
             return;
         }
 
         // Other models: streaming playback, no glow (no per-sentence timing).
-        const result = await fetchTTSStreaming(cleanText, model, voice);
+        const result = await fetchTTSStreaming(cleanText, model, voice, signal);
+        if (pendingManualTTSCancel === cancelPending) pendingManualTTSCancel = null;
         const audio = result.audio;
+        if (signal.aborted) {
+            audio.pause();
+            if (audio._revokeUrl) audio._revokeUrl();
+            return;
+        }
+        audio._abort = () => controller.abort();
+        if (!audio._revokeUrl && result.blobUrl) trackAudioBlobUrl(audio, result.blobUrl);
         playButton.classList.remove("tts-loading");
         playButton.disabled = false;
         takeOver(audio, undefined);
@@ -669,15 +730,19 @@ async function speakText(text, playButton, messageId) {
         // Handle streaming completion for caching and download button
         if (result.streamed && result.streamingComplete) {
             result.streamingComplete.then(({ blob }) => {
-                audioCache[cacheKey] = { blob };
+                setAudioCache(cacheKey, { blob });
                 enableDownloadButton(messageId, playButton, blob, voice);
-            }).catch(e => console.error("Streaming completion error:", e));
+            }).catch(e => {
+                if (e && e.name !== 'AbortError') console.error("Streaming completion error:", e);
+            });
         } else {
-            audioCache[cacheKey] = { blob: result.blob };
+            setAudioCache(cacheKey, { blob: result.blob });
             enableDownloadButton(messageId, playButton, result.blob, voice);
         }
     } catch (error) {
-        console.error('Error in TTS:', error);
+        if (!error || error.name !== 'AbortError') {
+            console.error('Error in TTS:', error);
+        }
         playButton.classList.remove("tts-loading");
         playButton.textContent = "Play"; // Reset button text on error
         playButton.disabled = false;
@@ -808,7 +873,7 @@ async function speakTextQueued(text, playButton, messageId) {
                 bindLifecycle(audio);
                 // Cache the full clip + final sentence timing once streaming finishes.
                 result.streamingComplete.then(({ blob }) => {
-                    audioCache[cacheKey] = { blob, sentences: result.sentences };
+                    setAudioCache(cacheKey, { blob, sentences: result.sentences });
                     enableDownloadButton(messageId, playButton, blob, voice);
                 }).catch(e => {
                     if (e && e.name !== 'AbortError') console.error("TTS SSE completion error:", e);
@@ -832,14 +897,14 @@ async function speakTextQueued(text, playButton, messageId) {
             if (result.streamed && result.streamingComplete) {
                 result.streamingComplete.then(({ blob }) => {
                     // Cache the blob for replay
-                    audioCache[cacheKey] = { blob };
+                    setAudioCache(cacheKey, { blob });
                     enableDownloadButton(messageId, playButton, blob, voice);
                 }).catch(e => {
                     if (e && e.name !== 'AbortError') console.error("Streaming completion error:", e);
                 });
             } else {
                 // Non-streamed fallback - cache immediately
-                audioCache[cacheKey] = { blob: result.blob };
+                setAudioCache(cacheKey, { blob: result.blob });
                 enableDownloadButton(messageId, playButton, result.blob, voice);
             }
 
@@ -1002,10 +1067,18 @@ function toggleAutoPlayTTS() {
         cancelQueuedPlayback();
         isPlayingTTS = false;
 
+        // Stop any in-flight manual TTS fetch
+        if (pendingManualTTSCancel) {
+            const cancelManual = pendingManualTTSCancel;
+            pendingManualTTSCancel = null;
+            cancelManual();
+        }
+
         // Stop any currently playing audio
         if (currentAudio) {
             const stopped = currentAudio;
             currentAudio = null;
+            if (stopped._abort) stopped._abort();
             stopped.pause();
             try { stopped.currentTime = 0; } catch (e) {}
             if (stopped._restoreButton) stopped._restoreButton();
@@ -1029,11 +1102,18 @@ function toggleAutoPlayTTS() {
 
 // Function to toggle audio playback
 function toggleAudioPlayback(audio, playButton) {
+    if (pendingManualTTSCancel) {
+        const cancelManual = pendingManualTTSCancel;
+        pendingManualTTSCancel = null;
+        cancelManual();
+    }
+
     if (currentAudio && currentAudio !== audio) {
         const previous = currentAudio;
         if (previous === currentQueuedAudio) {
             cancelQueuedPlayback();
         } else {
+            if (previous._abort) previous._abort();
             previous.pause();
             try { previous.currentTime = 0; } catch (e) {}
             if (previous._restoreButton) previous._restoreButton();
@@ -1043,8 +1123,14 @@ function toggleAudioPlayback(audio, playButton) {
     }
 
     if (audio.paused) {
-        audio.play();
         playButton.textContent = "Pause";
+        const playPromise = audio.play();
+        if (playPromise && typeof playPromise.catch === "function") {
+            playPromise.catch(() => {
+                playButton.textContent = "Play";
+                if (currentAudio === audio) currentAudio = null;
+            });
+        }
     } else {
         audio.pause();
         playButton.textContent = "Play";

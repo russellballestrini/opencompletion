@@ -41,6 +41,7 @@ function argument, never in a result, never in an error, never logged.
 
 import json
 import logging
+import math
 import os
 import sys
 import threading
@@ -68,9 +69,13 @@ COOLDOWN_S = 60.0
 USER_AGENT = "opencompletion"
 SOURCE = "classifier"
 
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_ERROR_BYTES = 4096
+
 _cooling = {}
 _cooling_lock = threading.Lock()
 _warned = set()
+_warned_lock = threading.Lock()
 
 # Cost & health counters, shared across threads, so a smoke test or a report
 # can say what a treatment cost, not only what it decided.
@@ -140,16 +145,27 @@ def mode(env=None):
     return "auto"
 
 
-def _env_float(env, name, default):
-    try:
-        return float(env.get(name) or default)
-    except ValueError:
+def _env_float(env, name, default, *, min_value=0.0, strict=False):
+    raw = env.get(name)
+    if raw is None or raw == "":
         return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val):
+        return default
+    if strict:
+        if val <= min_value:
+            return default
+    elif val < min_value:
+        return default
+    return val
 
 
 def default_timeout(env=None):
     env = os.environ if env is None else env
-    return _env_float(env, TIMEOUT_ENV, DEFAULT_TIMEOUT_S)
+    return _env_float(env, TIMEOUT_ENV, DEFAULT_TIMEOUT_S, min_value=0.0, strict=True)
 
 
 def default_cooldown(env=None):
@@ -157,14 +173,14 @@ def default_cooldown(env=None):
     a window of pure chat for every learner after one transient error, so
     the operator sizes it (0 disables)."""
     env = os.environ if env is None else env
-    return _env_float(env, COOLDOWN_ENV, COOLDOWN_S)
+    return _env_float(env, COOLDOWN_ENV, COOLDOWN_S, min_value=0.0)
 
 
 def min_p(env=None):
     """Confidence floor: a classifier verdict below it hands the decision to
     the chat path. 0 (default) trusts every verdict."""
     env = os.environ if env is None else env
-    return _env_float(env, MIN_P_ENV, 0.0)
+    return _env_float(env, MIN_P_ENV, 0.0, min_value=0.0)
 
 
 def available(env=None):
@@ -187,9 +203,10 @@ def available(env=None):
 
 
 def _warn_once(key, text):
-    if key in _warned:
-        return
-    _warned.add(key)
+    with _warned_lock:
+        if key in _warned:
+            return
+        _warned.add(key)
     try:
         print(f"classifier: {text}", file=sys.stderr)
     except Exception:  # noqa: BLE001
@@ -238,14 +255,24 @@ def _post_json(url, payload, key_env, timeout, env=None):
     req = urllib.request.Request(url, data=data, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read().decode("utf-8", errors="replace")
+            raw = resp.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise ClassifierError("response exceeded size limit")
+            return raw.decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         head = ""
         try:
-            head = exc.read().decode("utf-8", errors="replace")[:200]
+            head = exc.read(MAX_ERROR_BYTES).decode("utf-8", errors="replace")[:200]
         except Exception:  # noqa: BLE001
             pass
+        finally:
+            try:
+                exc.close()
+            except Exception:  # noqa: BLE001
+                pass
         raise ClassifierError(f"HTTP {exc.code}: {head}") from exc
+    except ClassifierError:
+        raise
     except Exception as exc:  # noqa: BLE001
         raise ClassifierError(f"{type(exc).__name__}: {exc}"[:200]) from exc
 
@@ -389,9 +416,10 @@ def list_models(env=None, timeout=None):
 
 def _round(v):
     try:
-        return round(float(v), 4)
+        val = float(v)
     except (TypeError, ValueError):
         return None
+    return round(val, 4) if math.isfinite(val) else None
 
 
 def choose(state, labels, *, instructions=None, criteria=None, extra=None, **kw):
@@ -425,11 +453,14 @@ def choose(state, labels, *, instructions=None, criteria=None, extra=None, **kw)
     for label in labels:
         raw = probs.get(label, 0.0)
         try:
-            dist[label] = float(raw)
+            val = float(raw)
         except (TypeError, ValueError) as exc:
             raise ClassifierError(
                 f"choice probability for '{label}' is not a number"
             ) from exc
+        if not math.isfinite(val) or val < 0:
+            raise ClassifierError(f"choice probability for '{label}' is invalid")
+        dist[label] = val
     total = sum(dist.values())
     if total > 0:
         dist = {label: v / total for label, v in dist.items()}
@@ -464,9 +495,12 @@ def yes_no(state, instructions, *, true=None, false=None, **kw):
     if p is None:
         raise ClassifierError("noul answer carried no probability")
     try:
-        return float(p)
+        val = float(p)
     except (TypeError, ValueError) as exc:
         raise ClassifierError("noul probability is not a number") from exc
+    if not math.isfinite(val) or val < 0:
+        raise ClassifierError("noul probability is invalid")
+    return val
 
 
 def score(state, levels, *, instructions=None, **kw):
@@ -487,6 +521,8 @@ def score(state, levels, *, instructions=None, **kw):
         numeric_score = float(raw_score)
     except (TypeError, ValueError) as exc:
         raise ClassifierError("score value is not a number") from exc
+    if not math.isfinite(numeric_score):
+        raise ClassifierError("score value is invalid")
     probs = a.get("probabilities")
     if probs is None:
         probs = {}
@@ -499,11 +535,14 @@ def score(state, levels, *, instructions=None, **kw):
         except (TypeError, ValueError):
             continue
         try:
-            dist[idx] = round(float(v), 4)
+            prob = float(v)
         except (TypeError, ValueError) as exc:
             raise ClassifierError(
                 f"score probability for '{k}' is not a number"
             ) from exc
+        if not math.isfinite(prob) or prob < 0:
+            raise ClassifierError(f"score probability for '{k}' is invalid")
+        dist[idx] = round(prob, 4)
     return dict(
         score=numeric_score,
         confidence=_round(a.get("confidence")),

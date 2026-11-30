@@ -134,7 +134,7 @@ const BROWSER_TOOLS = {
 };
 
 socket.on("tool_request", async (data) => {
-    const tool = BROWSER_TOOLS[data.tool];
+    const tool = Object.hasOwn(BROWSER_TOOLS, data.tool) ? BROWSER_TOOLS[data.tool] : null;
     let result;
     try {
         result = tool ? await tool(data.arguments || {}) : {error: `${data.tool} does not run in a browser`};
@@ -505,7 +505,9 @@ function speakSummary(line) {
     // Its own cache key per text: a new summary is new audio.
     let hash = 0;
     for (const c of text) hash = (hash * 31 + c.charCodeAt(0)) | 0;
-    queueTTS(text, button, "summary-" + (hash >>> 0).toString(36));
+    const summaryId = "summary-" + (hash >>> 0).toString(36);
+    button.dataset.summaryAudioId = summaryId;
+    queueTTS(text, button, summaryId);
 }
 
 // A delegate's newest session lines, folded; it grows as the run goes.
@@ -528,7 +530,7 @@ function toolLog(progress, open, finished = false) {
 // Pages a call found, or files it made (our own /attachments/ links).
 function toolSources(found) {
     const sources = (found || []).filter(
-        (s) => /^https?:\/\//.test(s.url) || /^\/attachments\/[0-9a-f]{32}\//.test(s.url));
+        (s) => s && typeof s.url === "string" && (/^https?:\/\//.test(s.url) || /^\/attachments\/[0-9a-f]{32}\//.test(s.url)));
     if (!sources.length) return null;
     const list = document.createElement("ol");
     list.className = "message-tool-sources";

@@ -127,13 +127,18 @@ document.addEventListener('DOMContentLoaded', (event) => {
         // says it is loading (utils.js modelsLoading) & Send waits for it.
         chatModels = modelsLoading(modelSelectDesktop);
         fetch('/models')
-            .then(response => response.json())
+            .then(response => {
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                return response.json();
+            })
             .then(data => {
-                const models = data.models;
+                const models = Array.isArray(data && data.models) ? data.models : [];
                 populateModelDropdown(models);
-                // Store in localStorage with expiration
-                storeValue(cacheKey, JSON.stringify(models));
-                storeValue(cacheExpirationKey, Date.now() + cacheDuration);
+                // Store in localStorage with expiration only when non-empty
+                if (models.length > 0) {
+                    storeValue(cacheKey, JSON.stringify(models));
+                    storeValue(cacheExpirationKey, Date.now() + cacheDuration);
+                }
             })
             .catch(error => {
                 // No list: people only, & the picker says so.
@@ -440,6 +445,33 @@ async function sendMessage() {
     }
 }
 
+// Direct quick-send for follow-up chips and multiple-choice buttons: emits
+// the chosen text without overwriting the composer draft or uploading queued files.
+async function sendQuickMessage(text) {
+    const messageToSend = String(text || "").trim();
+    if (!messageToSend) return;
+    let model = document.getElementById("model-select").value;
+    if (chatModels.loading()) {
+        if (waitingForModels) return;
+        waitingForModels = true;
+        const loaded = await chatModels.wait();
+        waitingForModels = false;
+        model = loaded ? document.getElementById("model-select").value : savedModel();
+        if (!model) {
+            chatTools.say(MODELS_NOT_LOADED);
+            return;
+        }
+    }
+    socket.emit("chat_message", {
+        "username": username,
+        "message": messageToSend,
+        "model": model,
+        "room_name": room_name,
+        "enable_thinking": enableThinking,
+        "bare": bareReplies
+    });
+}
+
 // Our Stop button shows while a reply streams in this room (the server
 // counts them) & ends them all; what they wrote so far stays.
 // When the last reply streaming here ends after a wait (15s or more), or
@@ -536,7 +568,7 @@ document.getElementById("message-form").addEventListener("submit", (e) => {
 
 // Event listener for the Enter key press in the textarea to send a message
 document.getElementById("message").addEventListener("keydown", function(e) {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
         sendMessage();
     }

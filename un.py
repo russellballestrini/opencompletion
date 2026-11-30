@@ -19,10 +19,17 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional, Dict, Any, List
+from urllib.parse import quote, urlparse
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore
 
 try:
     import requests
@@ -61,7 +68,29 @@ def _get_unsandbox_dir() -> Path:
     home = Path.home()
     unsandbox_dir = home / ".unsandbox"
     unsandbox_dir.mkdir(exist_ok=True, mode=0o700)
+    try:
+        os.chmod(unsandbox_dir, 0o700)
+    except OSError:
+        pass
     return unsandbox_dir
+
+
+def _parse_account_env() -> int:
+    """Parse UNSANDBOX_ACCOUNT env var as a non-negative integer (default 0)."""
+    raw = os.environ.get("UNSANDBOX_ACCOUNT")
+    if raw is None:
+        return 0
+    try:
+        idx = int(raw.strip())
+    except ValueError:
+        raise CredentialsError(
+            f"Invalid UNSANDBOX_ACCOUNT value {raw!r}: must be a non-negative integer"
+        )
+    if idx < 0:
+        raise CredentialsError(
+            f"Invalid UNSANDBOX_ACCOUNT value {raw!r}: must be a non-negative integer"
+        )
+    return idx
 
 
 def _load_credentials_from_csv(csv_path: Path, account_index: int = 0) -> Optional[tuple[str, str]]:
@@ -124,7 +153,7 @@ def _resolve_credentials(
         return (env_pk, env_sk)
 
     # Tier 4: Default CSV lookup (UNSANDBOX_ACCOUNT env or index 0)
-    default_index = int(os.environ.get("UNSANDBOX_ACCOUNT", "0"))
+    default_index = _parse_account_env()
     unsandbox_dir = _get_unsandbox_dir()
     creds = _load_credentials_from_csv(unsandbox_dir / "accounts.csv", default_index)
     if creds:
@@ -142,6 +171,68 @@ def _resolve_credentials(
         "  4. ~/.unsandbox/accounts.csv\n"
         "  5. ./accounts.csv"
     )
+
+
+def _validate_path_segment(value: str, label: str = "resource ID") -> str:
+    """Validate a single URL path segment and return its percent-encoded form."""
+    if not isinstance(value, str) or not value or value in (".", ".."):
+        raise ValueError(f"Invalid {label}: {value!r}")
+    for ch in value:
+        if ch in "/\\?#" or ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F:
+            raise ValueError(f"Invalid {label}: {value!r}")
+    return quote(value, safe="")
+
+
+def _validate_base_url(url: str, name: str = "base URL") -> str:
+    """Validate that a base URL uses http:// or https:// with a non-empty hostname."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError(f"Invalid {name}: {url!r}")
+    stripped = url.strip().rstrip("/")
+    parsed = urlparse(stripped)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ValueError(
+            f"Invalid {name}: must use http:// or https:// with a non-empty hostname"
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"Invalid {name}: userinfo is not allowed in base URL")
+    if parsed.query or parsed.fragment or any(
+        ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped
+    ):
+        raise ValueError(
+            f"Invalid {name}: must not contain whitespace, control characters, query, or fragment"
+        )
+    return stripped
+
+
+def _write_private_atomic(target: Path, content: str) -> None:
+    """Atomically write content to target via an exclusive 0600 random temp file."""
+    tmp = target.with_name(f".{target.name}.{secrets.token_hex(8)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    dir_fd = None
+    try:
+        dir_fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
 
 
 def _sign_request(
@@ -185,7 +276,8 @@ def _make_request(
     Raises DependencyError if requests is not installed.
     """
     _check_requests()
-    url = f"{API_BASE}{path}"
+    base = _validate_base_url(API_BASE, "API_BASE")
+    url = f"{base}{path}"
     timestamp = int(time.time())
     # Serialize once: the bytes we sign are the bytes we send ({} included)
     body = json.dumps(data) if data is not None else ""
@@ -201,15 +293,15 @@ def _make_request(
     }
 
     if method == "GET":
-        response = requests.get(url, headers=headers, timeout=120)
+        response = requests.get(url, headers=headers, timeout=120, allow_redirects=False)
     elif method == "POST":
-        response = requests.post(url, headers=headers, data=payload, timeout=120)
+        response = requests.post(url, headers=headers, data=payload, timeout=120, allow_redirects=False)
     elif method == "PUT":
-        response = requests.put(url, headers=headers, data=payload, timeout=120)
+        response = requests.put(url, headers=headers, data=payload, timeout=120, allow_redirects=False)
     elif method == "PATCH":
-        response = requests.patch(url, headers=headers, data=payload, timeout=120)
+        response = requests.patch(url, headers=headers, data=payload, timeout=120, allow_redirects=False)
     elif method == "DELETE":
-        response = requests.delete(url, headers=headers, data=payload, timeout=120)
+        response = requests.delete(url, headers=headers, data=payload, timeout=120, allow_redirects=False)
     else:
         raise ValueError(f"Unsupported HTTP method: {method}")
 
@@ -235,7 +327,9 @@ def _make_request_with_sudo(
     """
     import sys
 
-    url = f"{API_BASE}{path}"
+    _check_requests()
+    base = _validate_base_url(API_BASE, "API_BASE")
+    url = f"{base}{path}"
     timestamp = int(time.time())
     # Serialize once: the bytes we sign are the bytes we send ({} included)
     body = json.dumps(data) if data is not None else ""
@@ -251,15 +345,15 @@ def _make_request_with_sudo(
     }
 
     if method == "GET":
-        response = requests.get(url, headers=headers, timeout=120)
+        response = requests.get(url, headers=headers, timeout=120, allow_redirects=False)
     elif method == "POST":
-        response = requests.post(url, headers=headers, data=payload, timeout=120)
+        response = requests.post(url, headers=headers, data=payload, timeout=120, allow_redirects=False)
     elif method == "PUT":
-        response = requests.put(url, headers=headers, data=payload, timeout=120)
+        response = requests.put(url, headers=headers, data=payload, timeout=120, allow_redirects=False)
     elif method == "PATCH":
-        response = requests.patch(url, headers=headers, data=payload, timeout=120)
+        response = requests.patch(url, headers=headers, data=payload, timeout=120, allow_redirects=False)
     elif method == "DELETE":
-        response = requests.delete(url, headers=headers, data=payload, timeout=120)
+        response = requests.delete(url, headers=headers, data=payload, timeout=120, allow_redirects=False)
     else:
         raise ValueError(f"Unsupported HTTP method: {method}")
 
@@ -267,9 +361,18 @@ def _make_request_with_sudo(
     if response.status_code == 428:
         try:
             challenge_data = response.json()
-            challenge_id = challenge_data.get("challenge_id", "")
+            if isinstance(challenge_data, dict):
+                raw_cid = challenge_data.get("challenge_id")
+                challenge_id = str(raw_cid) if raw_cid is not None else ""
+            else:
+                challenge_id = ""
         except (ValueError, KeyError):
             challenge_id = ""
+
+        if not sys.stdin or not getattr(sys.stdin, "isatty", lambda: False)():
+            raise RuntimeError(
+                "Sudo OTP confirmation required (HTTP 428), but stdin is not an interactive TTY"
+            )
 
         print("\033[33mConfirmation required. Check your email for a one-time code.\033[0m", file=sys.stderr)
         try:
@@ -294,15 +397,15 @@ def _make_request_with_sudo(
         }
 
         if method == "GET":
-            response = requests.get(url, headers=retry_headers, timeout=120)
+            response = requests.get(url, headers=retry_headers, timeout=120, allow_redirects=False)
         elif method == "POST":
-            response = requests.post(url, headers=retry_headers, data=payload, timeout=120)
+            response = requests.post(url, headers=retry_headers, data=payload, timeout=120, allow_redirects=False)
         elif method == "PUT":
-            response = requests.put(url, headers=retry_headers, data=payload, timeout=120)
+            response = requests.put(url, headers=retry_headers, data=payload, timeout=120, allow_redirects=False)
         elif method == "PATCH":
-            response = requests.patch(url, headers=retry_headers, data=payload, timeout=120)
+            response = requests.patch(url, headers=retry_headers, data=payload, timeout=120, allow_redirects=False)
         elif method == "DELETE":
-            response = requests.delete(url, headers=retry_headers, data=payload, timeout=120)
+            response = requests.delete(url, headers=retry_headers, data=payload, timeout=120, allow_redirects=False)
 
     response.raise_for_status()
     return response.json()
@@ -338,8 +441,8 @@ def _save_languages_cache(languages: List[str]) -> None:
     """Save languages to cache."""
     try:
         cache_path = _get_languages_cache_path()
-        with open(cache_path, "w") as f:
-            json.dump({"languages": languages, "timestamp": int(time.time())}, f)
+        payload = json.dumps({"languages": languages, "timestamp": int(time.time())})
+        _write_private_atomic(cache_path, payload)
     except Exception:
         pass  # Cache failures are non-fatal
 
@@ -462,7 +565,7 @@ def get_job(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("GET", f"/jobs/{job_id}", public_key, secret_key)
+    return _make_request("GET", f"/jobs/{_validate_path_segment(job_id, 'job_id')}", public_key, secret_key)
 
 
 def wait_for_job(
@@ -494,18 +597,23 @@ def wait_for_job(
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     poll_count = 0
-    start_time = time.time()
+    start_time = time.monotonic()
 
     while True:
         # Check timeout
+        remaining = None
         if timeout is not None:
-            elapsed = time.time() - start_time
-            if elapsed >= timeout:
+            elapsed = time.monotonic() - start_time
+            remaining = timeout - elapsed
+            if remaining <= 0:
                 raise TimeoutError(f"Job {job_id} did not complete within {timeout} seconds")
 
-        # Sleep before polling
+        # Sleep before polling (capped to remaining timeout)
         delay_idx = min(poll_count, len(POLL_DELAYS_MS) - 1)
-        time.sleep(POLL_DELAYS_MS[delay_idx] / 1000.0)
+        delay = POLL_DELAYS_MS[delay_idx] / 1000.0
+        if remaining is not None:
+            delay = min(delay, remaining)
+        time.sleep(delay)
         poll_count += 1
 
         response = get_job(job_id, public_key, secret_key)
@@ -539,7 +647,7 @@ def cancel_job(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("DELETE", f"/jobs/{job_id}", public_key, secret_key)
+    return _make_request("DELETE", f"/jobs/{_validate_path_segment(job_id, 'job_id')}", public_key, secret_key)
 
 
 def list_jobs(
@@ -710,7 +818,7 @@ def session_snapshot(
     if name:
         data["name"] = name
 
-    response = _make_request("POST", f"/sessions/{session_id}/snapshot", public_key, secret_key, data)
+    response = _make_request("POST", f"/sessions/{_validate_path_segment(session_id, 'session_id')}/snapshot", public_key, secret_key, data)
     return response.get("snapshot_id") or response.get("id")
 
 
@@ -744,7 +852,7 @@ def service_snapshot(
     if name:
         data["name"] = name
 
-    response = _make_request("POST", f"/services/{service_id}/snapshot", public_key, secret_key, data)
+    response = _make_request("POST", f"/services/{_validate_path_segment(service_id, 'service_id')}/snapshot", public_key, secret_key, data)
     return response.get("snapshot_id") or response.get("id")
 
 
@@ -802,7 +910,7 @@ def get_snapshot(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("GET", f"/snapshots/{snapshot_id}", public_key, secret_key)
+    return _make_request("GET", f"/snapshots/{_validate_path_segment(snapshot_id, 'snapshot_id')}", public_key, secret_key)
 
 
 def restore_snapshot(
@@ -827,7 +935,7 @@ def restore_snapshot(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/snapshots/{snapshot_id}/restore", public_key, secret_key, {})
+    return _make_request("POST", f"/snapshots/{_validate_path_segment(snapshot_id, 'snapshot_id')}/restore", public_key, secret_key, {})
 
 
 def delete_snapshot(
@@ -852,7 +960,7 @@ def delete_snapshot(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request_with_sudo("DELETE", f"/snapshots/{snapshot_id}", public_key, secret_key)
+    return _make_request_with_sudo("DELETE", f"/snapshots/{_validate_path_segment(snapshot_id, 'snapshot_id')}", public_key, secret_key)
 
 
 # =============================================================================
@@ -906,7 +1014,7 @@ def get_session(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("GET", f"/sessions/{session_id}", public_key, secret_key)
+    return _make_request("GET", f"/sessions/{_validate_path_segment(session_id, 'session_id')}", public_key, secret_key)
 
 
 def create_session(
@@ -982,7 +1090,7 @@ def delete_session(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("DELETE", f"/sessions/{session_id}", public_key, secret_key)
+    return _make_request("DELETE", f"/sessions/{_validate_path_segment(session_id, 'session_id')}", public_key, secret_key)
 
 
 def freeze_session(
@@ -1007,7 +1115,7 @@ def freeze_session(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/sessions/{session_id}/freeze", public_key, secret_key, {})
+    return _make_request("POST", f"/sessions/{_validate_path_segment(session_id, 'session_id')}/freeze", public_key, secret_key, {})
 
 
 def unfreeze_session(
@@ -1032,7 +1140,7 @@ def unfreeze_session(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/sessions/{session_id}/unfreeze", public_key, secret_key, {})
+    return _make_request("POST", f"/sessions/{_validate_path_segment(session_id, 'session_id')}/unfreeze", public_key, secret_key, {})
 
 
 def boost_session(
@@ -1057,7 +1165,7 @@ def boost_session(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/sessions/{session_id}/boost", public_key, secret_key, {})
+    return _make_request("POST", f"/sessions/{_validate_path_segment(session_id, 'session_id')}/boost", public_key, secret_key, {})
 
 
 def unboost_session(
@@ -1082,7 +1190,7 @@ def unboost_session(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/sessions/{session_id}/unboost", public_key, secret_key, {})
+    return _make_request("POST", f"/sessions/{_validate_path_segment(session_id, 'session_id')}/unboost", public_key, secret_key, {})
 
 
 def shell_session(
@@ -1114,7 +1222,7 @@ def shell_session(
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     return _make_request(
         "POST",
-        f"/sessions/{session_id}/shell",
+        f"/sessions/{_validate_path_segment(session_id, 'session_id')}/shell",
         public_key,
         secret_key,
         {"command": command},
@@ -1243,7 +1351,7 @@ def get_service(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("GET", f"/services/{service_id}", public_key, secret_key)
+    return _make_request("GET", f"/services/{_validate_path_segment(service_id, 'service_id')}", public_key, secret_key)
 
 
 def update_service(
@@ -1277,7 +1385,7 @@ def update_service(
         data["vcpu"] = vcpu
     data.update(kwargs)
 
-    return _make_request("PATCH", f"/services/{service_id}", public_key, secret_key, data)
+    return _make_request("PATCH", f"/services/{_validate_path_segment(service_id, 'service_id')}", public_key, secret_key, data)
 
 
 def delete_service(
@@ -1302,7 +1410,7 @@ def delete_service(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request_with_sudo("DELETE", f"/services/{service_id}", public_key, secret_key)
+    return _make_request_with_sudo("DELETE", f"/services/{_validate_path_segment(service_id, 'service_id')}", public_key, secret_key)
 
 
 def freeze_service(
@@ -1327,7 +1435,7 @@ def freeze_service(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/services/{service_id}/freeze", public_key, secret_key, {})
+    return _make_request("POST", f"/services/{_validate_path_segment(service_id, 'service_id')}/freeze", public_key, secret_key, {})
 
 
 def unfreeze_service(
@@ -1352,7 +1460,7 @@ def unfreeze_service(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/services/{service_id}/unfreeze", public_key, secret_key, {})
+    return _make_request("POST", f"/services/{_validate_path_segment(service_id, 'service_id')}/unfreeze", public_key, secret_key, {})
 
 
 def lock_service(
@@ -1377,7 +1485,7 @@ def lock_service(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/services/{service_id}/lock", public_key, secret_key, {})
+    return _make_request("POST", f"/services/{_validate_path_segment(service_id, 'service_id')}/lock", public_key, secret_key, {})
 
 
 def unlock_service(
@@ -1402,7 +1510,7 @@ def unlock_service(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request_with_sudo("POST", f"/services/{service_id}/unlock", public_key, secret_key, {})
+    return _make_request_with_sudo("POST", f"/services/{_validate_path_segment(service_id, 'service_id')}/unlock", public_key, secret_key, {})
 
 
 def update_service_domains(
@@ -1426,7 +1534,7 @@ def update_service_domains(
         Response dict with updated domains
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("PUT", f"/services/{service_id}/domains", public_key, secret_key, {action: domains})
+    return _make_request("PUT", f"/services/{_validate_path_segment(service_id, 'service_id')}/domains", public_key, secret_key, {action: domains})
 
 
 def set_unfreeze_on_demand(
@@ -1458,7 +1566,7 @@ def set_unfreeze_on_demand(
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     return _make_request(
         "PATCH",
-        f"/services/{service_id}",
+        f"/services/{_validate_path_segment(service_id, 'service_id')}",
         public_key,
         secret_key,
         {"unfreeze_on_demand": enabled},
@@ -1494,7 +1602,7 @@ def set_show_freeze_page(
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     return _make_request(
         "PATCH",
-        f"/services/{service_id}",
+        f"/services/{_validate_path_segment(service_id, 'service_id')}",
         public_key,
         secret_key,
         {"show_freeze_page": enabled},
@@ -1525,7 +1633,7 @@ def get_service_logs(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    path = f"/services/{service_id}/logs"
+    path = f"/services/{_validate_path_segment(service_id, 'service_id')}/logs"
     if all_logs:
         path += "?all=true"
     return _make_request("GET", path, public_key, secret_key)
@@ -1556,7 +1664,7 @@ def get_service_env(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("GET", f"/services/{service_id}/env", public_key, secret_key)
+    return _make_request("GET", f"/services/{_validate_path_segment(service_id, 'service_id')}/env", public_key, secret_key)
 
 
 def set_service_env(
@@ -1589,7 +1697,7 @@ def set_service_env(
     # PUT /services/{id}/env takes JSON {"env": {KEY: value, ...}}
     return _make_request(
         "PUT",
-        f"/services/{service_id}/env",
+        f"/services/{_validate_path_segment(service_id, 'service_id')}/env",
         public_key,
         secret_key,
         {"env": dict(env_dict)},
@@ -1603,11 +1711,13 @@ def delete_service_env(
     secret_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Delete environment vault or specific keys from a service.
+    Delete environment vault for a service.
 
     Args:
         service_id: Service ID to delete env from
-        keys: Optional list of specific keys to delete; if None, deletes entire vault
+        keys: Individual key deletion is not supported by DELETE /services/:id/env;
+            passing a non-None value raises NotImplementedError to prevent accidental
+            full-vault deletion.
         public_key: Optional API key
         secret_key: Optional API secret
 
@@ -1615,13 +1725,19 @@ def delete_service_env(
         Response dict with deletion confirmation
 
     Raises:
+        NotImplementedError: When keys is not None
+        ValueError: Invalid service_id or response format
         requests.RequestException: Network errors
-        ValueError: Invalid response format
         CredentialsError: Missing credentials
     """
+    if keys is not None:
+        raise NotImplementedError(
+            "Deleting individual keys is not supported by DELETE /services/:id/env; "
+            "export with export_service_env, edit locally, and call set_service_env"
+        )
+    sid = _validate_path_segment(service_id, "service_id")
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    path = f"/services/{service_id}/env"
-    # If specific keys provided, could add as query params (API dependent)
+    path = f"/services/{sid}/env"
     return _make_request("DELETE", path, public_key, secret_key)
 
 
@@ -1650,7 +1766,7 @@ def export_service_env(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/services/{service_id}/env/export", public_key, secret_key, {})
+    return _make_request("POST", f"/services/{_validate_path_segment(service_id, 'service_id')}/env/export", public_key, secret_key, {})
 
 
 def redeploy_service(
@@ -1690,7 +1806,7 @@ def redeploy_service(
     if input_files:
         data["input_files"] = input_files
 
-    return _make_request("POST", f"/services/{service_id}/redeploy", public_key, secret_key, data)
+    return _make_request("POST", f"/services/{_validate_path_segment(service_id, 'service_id')}/redeploy", public_key, secret_key, data)
 
 
 def execute_in_service(
@@ -1723,7 +1839,7 @@ def execute_in_service(
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     return _make_request(
         "POST",
-        f"/services/{service_id}/execute",
+        f"/services/{_validate_path_segment(service_id, 'service_id')}/execute",
         public_key,
         secret_key,
         {"command": command, "timeout": timeout},
@@ -1756,7 +1872,7 @@ def resize_service(
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     return _make_request(
         "PATCH",
-        f"/services/{service_id}",
+        f"/services/{_validate_path_segment(service_id, 'service_id')}",
         public_key,
         secret_key,
         {"vcpu": vcpu},
@@ -1790,7 +1906,7 @@ def lock_snapshot(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/snapshots/{snapshot_id}/lock", public_key, secret_key, {})
+    return _make_request("POST", f"/snapshots/{_validate_path_segment(snapshot_id, 'snapshot_id')}/lock", public_key, secret_key, {})
 
 
 def unlock_snapshot(
@@ -1815,7 +1931,7 @@ def unlock_snapshot(
         CredentialsError: Missing credentials
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request_with_sudo("POST", f"/snapshots/{snapshot_id}/unlock", public_key, secret_key, {})
+    return _make_request_with_sudo("POST", f"/snapshots/{_validate_path_segment(snapshot_id, 'snapshot_id')}/unlock", public_key, secret_key, {})
 
 
 def clone_snapshot(
@@ -1856,7 +1972,7 @@ def clone_snapshot(
     if ports:
         data["ports"] = ports
 
-    return _make_request("POST", f"/snapshots/{snapshot_id}/clone", public_key, secret_key, data)
+    return _make_request("POST", f"/snapshots/{_validate_path_segment(snapshot_id, 'snapshot_id')}/clone", public_key, secret_key, data)
 
 
 # =============================================================================
@@ -1935,7 +2051,7 @@ def list_images(
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     endpoint = "/images"
     if filter_type:
-        endpoint = f"/images/{filter_type}"
+        endpoint = f"/images/{_validate_path_segment(filter_type, 'filter_type')}"
     return _make_request("GET", endpoint, public_key, secret_key)
 
 
@@ -1960,7 +2076,7 @@ def get_image(
         - trusted_keys, created_at
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("GET", f"/images/{image_id}", public_key, secret_key)
+    return _make_request("GET", f"/images/{_validate_path_segment(image_id, 'image_id')}", public_key, secret_key)
 
 
 def delete_image(
@@ -1982,7 +2098,7 @@ def delete_image(
         Response dict with deletion confirmation
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request_with_sudo("DELETE", f"/images/{image_id}", public_key, secret_key)
+    return _make_request_with_sudo("DELETE", f"/images/{_validate_path_segment(image_id, 'image_id')}", public_key, secret_key)
 
 
 def lock_image(
@@ -2002,7 +2118,7 @@ def lock_image(
         Response dict with lock status
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/images/{image_id}/lock", public_key, secret_key, {})
+    return _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/lock", public_key, secret_key, {})
 
 
 def unlock_image(
@@ -2022,7 +2138,7 @@ def unlock_image(
         Response dict with unlock confirmation
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request_with_sudo("POST", f"/images/{image_id}/unlock", public_key, secret_key, {})
+    return _make_request_with_sudo("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/unlock", public_key, secret_key, {})
 
 
 def set_image_visibility(
@@ -2047,7 +2163,7 @@ def set_image_visibility(
         Response dict with updated image info
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/images/{image_id}/visibility", public_key, secret_key, {"visibility": visibility})
+    return _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/visibility", public_key, secret_key, {"visibility": visibility})
 
 
 def grant_image_access(
@@ -2071,7 +2187,7 @@ def grant_image_access(
         Response dict with updated trusted_keys list
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/images/{image_id}/grant", public_key, secret_key, {"trusted_api_key": trusted_api_key})
+    return _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/grant", public_key, secret_key, {"trusted_api_key": trusted_api_key})
 
 
 def revoke_image_access(
@@ -2093,7 +2209,7 @@ def revoke_image_access(
         Response dict with updated trusted_keys list
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/images/{image_id}/revoke", public_key, secret_key, {"trusted_api_key": trusted_api_key})
+    return _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/revoke", public_key, secret_key, {"trusted_api_key": trusted_api_key})
 
 
 def list_image_trusted(
@@ -2114,7 +2230,7 @@ def list_image_trusted(
         - trusted_keys: List of API public keys with access
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("GET", f"/images/{image_id}/trusted", public_key, secret_key)
+    return _make_request("GET", f"/images/{_validate_path_segment(image_id, 'image_id')}/trusted", public_key, secret_key)
 
 
 def transfer_image(
@@ -2138,7 +2254,7 @@ def transfer_image(
         Response dict with updated owner info
     """
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
-    return _make_request("POST", f"/images/{image_id}/transfer", public_key, secret_key, {"to_api_key": to_api_key})
+    return _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/transfer", public_key, secret_key, {"to_api_key": to_api_key})
 
 
 def spawn_from_image(
@@ -2179,7 +2295,7 @@ def spawn_from_image(
         data["ports"] = ports
     if bootstrap:
         data["bootstrap"] = bootstrap
-    return _make_request("POST", f"/images/{image_id}/spawn", public_key, secret_key, data)
+    return _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/spawn", public_key, secret_key, data)
 
 
 def clone_image(
@@ -2214,7 +2330,7 @@ def clone_image(
         data["name"] = name
     if description:
         data["description"] = description
-    return _make_request("POST", f"/images/{image_id}/clone", public_key, secret_key, data)
+    return _make_request("POST", f"/images/{_validate_path_segment(image_id, 'image_id')}/clone", public_key, secret_key, data)
 
 
 # =============================================================================
@@ -2248,9 +2364,11 @@ def validate_keys(
         ValueError: Invalid response format
         CredentialsError: Missing credentials
     """
+    _check_requests()
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
 
-    url = f"{API_BASE}/keys/validate"
+    base = _validate_base_url(API_BASE, "API_BASE")
+    url = f"{base}/keys/validate"
     timestamp = int(time.time())
     body = ""
 
@@ -2263,7 +2381,7 @@ def validate_keys(
         "Content-Type": "application/json",
     }
 
-    response = requests.post(url, headers=headers, data=body, timeout=30)
+    response = requests.post(url, headers=headers, data=body, timeout=30, allow_redirects=False)
     response.raise_for_status()
     return response.json()
 
@@ -2329,8 +2447,17 @@ PORTAL_BASE = (os.environ.get("UNSANDBOX_PORTAL_URL") or "https://unsandbox.com"
 
 
 def _logs_path(source: str, stream: bool = False) -> str:
-    source = (source or "all").strip("/") or "all"
-    return f"/logs/{source}" + ("/stream" if stream else "")
+    raw = "all" if (source is None or source == "") else source
+    if not isinstance(raw, str):
+        raise ValueError(f"Invalid log source: {source!r}")
+    if raw in ("all", "api", "portal"):
+        normalized = raw
+    elif raw.startswith("pool/"):
+        node = _validate_path_segment(raw[5:], "pool node")
+        normalized = f"pool/{node}"
+    else:
+        raise ValueError(f"Invalid log source: {source!r}")
+    return f"/logs/{normalized}" + ("/stream" if stream else "")
 
 
 def _logs_query(**params) -> str:
@@ -2342,6 +2469,7 @@ def _logs_query(**params) -> str:
 def _portal_logs_get(path: str, query: str, public_key: str, secret_key: str, stream: bool = False):
     """Signed GET to the portal; returns the requests.Response (caller checks status)."""
     _check_requests()
+    base = _validate_base_url(PORTAL_BASE, "PORTAL_BASE")
     timestamp = int(time.time())
     headers = {
         "Authorization": f"Bearer {public_key}",
@@ -2350,9 +2478,9 @@ def _portal_logs_get(path: str, query: str, public_key: str, secret_key: str, st
     }
     if stream:
         headers["Accept"] = "text/event-stream"
-        return requests.get(f"{PORTAL_BASE}{path}{query}", headers=headers, stream=True,
-                            timeout=(30, 120))
-    return requests.get(f"{PORTAL_BASE}{path}{query}", headers=headers, timeout=120)
+        return requests.get(f"{base}{path}{query}", headers=headers, stream=True,
+                            timeout=(30, 120), allow_redirects=False)
+    return requests.get(f"{base}{path}{query}", headers=headers, timeout=120, allow_redirects=False)
 
 
 def logs_fetch(
@@ -2470,7 +2598,11 @@ def _write_log_cursor() -> None:
     try:
         p = _log_cursor_path()
         p.parent.mkdir(mode=0o700, exist_ok=True)
-        p.write_text(f"{int(time.time())}\n")
+        try:
+            os.chmod(p.parent, 0o700)
+        except OSError:
+            pass
+        _write_private_atomic(p, f"{int(time.time())}\n")
     except OSError:
         pass
 
@@ -2564,10 +2696,15 @@ def _paas_command(argv: List[str]) -> int:
     if since is None:
         since = _read_log_cursor() or "5m"
     _check_requests()
+    try:
+        log_path = _logs_path(source, stream=follow)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
     if follow:
         return _paas_logs_follow(source, grep, level, public_key, secret_key)
     try:
-        response = _portal_logs_get(_logs_path(source),
+        response = _portal_logs_get(log_path,
                                     _logs_query(lines=lines, since=since, grep=grep, level=level),
                                     public_key, secret_key)
     except requests.exceptions.RequestException as e:
@@ -2662,8 +2799,10 @@ def health_check() -> bool:
         True if API is healthy, False otherwise
     """
     global _last_error
+    _check_requests()
+    base = _validate_base_url(API_BASE, "API_BASE")
     try:
-        response = requests.get(f"{API_BASE}/health", timeout=10)
+        response = requests.get(f"{base}/health", timeout=10, allow_redirects=False)
         if response.status_code == 200:
             return True
         _last_error = f"Health check failed: HTTP {response.status_code}"
@@ -3025,7 +3164,9 @@ Examples:
                               help="Ports for spawned service (comma-separated)")
 
     # Key subcommand
-    key_parser = subparsers.add_parser("key", help="Check API key validity, or rotate its secret")
+    key_parser = subparsers.add_parser("key", help="Check API key validity, buy credit, or rotate its secret")
+    key_parser.add_argument("--buy-credit", dest="buy_credit", action="store_true",
+                            help="Open our portal to buy credit for this key")
     key_parser.add_argument("--rotate", action="store_true",
                             help="Rotate this key's secret (sudo OTP); updates accounts.csv in place")
     key_parser.add_argument("--otp", metavar="CODE",
@@ -3104,6 +3245,8 @@ def cli_main():
         elif args.command == "key":
             if getattr(args, "rotate", False):
                 _handle_key_rotate(args, public_key, secret_key)
+            elif getattr(args, "buy_credit", False):
+                _handle_key_buy_credit(public_key, secret_key)
             else:
                 _handle_key_command(public_key, secret_key)
         elif args.command == "languages":
@@ -3553,8 +3696,36 @@ def _handle_image_command(args, public_key: str, secret_key: str):
         sys.exit(2)
 
 
+def _key_billing(result: dict) -> str:
+    """Billing from a /keys/validate payload: "billing" when set, else derived from
+    the deprecated "tier" (-1 free, 0 demo, other credit), else "N/A"."""
+    billing = result.get("billing")
+    if isinstance(billing, str) and billing:
+        return billing
+    tier = result.get("tier")
+    if isinstance(tier, (int, float)) and not isinstance(tier, bool):
+        return "free" if tier == -1 else "demo" if tier == 0 else "credit"
+    return "N/A"
+
+
+def _handle_key_buy_credit(public_key: str, secret_key: str):
+    """un key --buy-credit: open our portal's buy credit page."""
+    public_key, _ = _resolve_credentials(public_key, secret_key)
+    portal_base = _validate_base_url(PORTAL_BASE, "PORTAL_BASE")
+    url = f"{portal_base}/buy-credit?key={quote(public_key, safe='')}"
+    print("Opening buy credit page in browser...")
+    print(f"If browser doesn't open, visit: {url}")
+    try:
+        import webbrowser
+        webbrowser.open(url)
+    except Exception:
+        pass
+
+
 def _handle_key_command(public_key: str, secret_key: str):
     """Handle key validation command (CLI_SPEC.md: `un key` output)."""
+    _check_requests()
+    api_base = _validate_base_url(API_BASE, "API_BASE")
     public_key, secret_key = _resolve_credentials(public_key, secret_key)
     timestamp = int(time.time())
     headers = {
@@ -3564,7 +3735,9 @@ def _handle_key_command(public_key: str, secret_key: str):
         "Content-Type": "application/json",
     }
     try:
-        response = requests.post(f"{API_BASE}/keys/validate", headers=headers, data="", timeout=30)
+        response = requests.post(
+            f"{api_base}/keys/validate", headers=headers, data="", timeout=30, allow_redirects=False
+        )
     except requests.RequestException as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
@@ -3589,9 +3762,10 @@ def _handle_key_command(public_key: str, secret_key: str):
 
     if state != "active":
         if state == "expired":
+            portal_base = _validate_base_url(PORTAL_BASE, "PORTAL_BASE")
             print("Expired")
             print(f"Public Key: {public_key}")
-            print(f"To renew: Visit {PORTAL_BASE}/keys/extend")
+            print(f"To buy credit: Visit {portal_base}/buy-credit?key={quote(public_key, safe='')}")
         elif state == "suspended":
             print("Suspended")
             print(f"Public Key: {public_key}")
@@ -3611,10 +3785,15 @@ def _handle_key_command(public_key: str, secret_key: str):
             remaining = "expired"
         else:
             remaining = f"{left // 86400}d {left % 86400 // 3600}h {left % 3600 // 60}m"
-    tier = result.get("tier")
+    billing = _key_billing(result)
+    concurrency = result.get("concurrency")
     print("Valid")
     print(f"Public Key: {public_key}")
-    print(f"Tier: {tier if tier is not None else 'N/A'}")
+    print(f"Billing: {billing}")
+    print(f"Concurrency: {concurrency if concurrency is not None else 'N/A'}")
+    credit = result.get("credit_balance_usd")
+    if billing == "credit" and credit is not None:
+        print(f"Credit: ${credit}")
     print(f"Status: {result.get('status') or 'N/A'}")
     print(f"Expires: {expires}")
     print(f"Time Remaining: {remaining}")
@@ -3627,7 +3806,7 @@ def _credentials_csv_path(args) -> Optional[Path]:
         return None
     if args.account is None and os.environ.get("UNSANDBOX_PUBLIC_KEY") and os.environ.get("UNSANDBOX_SECRET_KEY"):
         return None
-    index = args.account if args.account is not None else int(os.environ.get("UNSANDBOX_ACCOUNT", "0"))
+    index = args.account if args.account is not None else _parse_account_env()
     for path in (_get_unsandbox_dir() / "accounts.csv", Path("accounts.csv")):
         if _load_credentials_from_csv(path, index):
             return path
@@ -3637,32 +3816,50 @@ def _credentials_csv_path(args) -> Optional[Path]:
 def _rewrite_accounts_csv(path: Path, public_key: str, new_secret: str) -> bool:
     """Replace the secret on the line whose first field is public_key. Every other
     line, field, comment and the order stay as they are. Temp file (0600) + rename."""
-    lines = path.read_text().split("\n")
-    changed = False
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        fields = line.split(",")
-        if len(fields) >= 2 and fields[0].strip() == public_key:
-            fields[1] = new_secret
-            lines[i] = ",".join(fields)
-            changed = True
-            break
-    if not changed:
-        return False
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write("\n".join(lines))
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
-    return True
+    path = Path(path)
+    lock_fd = None
+    if fcntl is not None:
+        lock_path = path.with_name(f".{path.name}.lock")
+        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            os.chmod(lock_path, 0o600)
+        except OSError:
+            pass
+    try:
+        if lock_fd is not None:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        lines = path.read_text().split("\n")
+        changed = False
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            fields = line.split(",")
+            if len(fields) >= 2 and fields[0].strip() == public_key:
+                fields[1] = new_secret
+                lines[i] = ",".join(fields)
+                changed = True
+                break
+        if not changed:
+            return False
+        _write_private_atomic(path, "\n".join(lines))
+        return True
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
 
 
 def _handle_key_rotate(args, public_key: str, secret_key: str):
     """un key --rotate [--otp CODE]: rotate this key's secret (see CLI_SPEC.md)."""
     _check_requests()
+    base = _validate_base_url(API_BASE, "API_BASE")
     path = "/keys/self/rotate-secret"
     body = "{}"
     unsandbox_dir = _get_unsandbox_dir()
@@ -3681,13 +3878,19 @@ def _handle_key_rotate(args, public_key: str, secret_key: str):
         if otp:
             headers["X-Sudo-OTP"] = otp
             headers["X-Sudo-Challenge"] = challenge or ""
-        return requests.post(f"{API_BASE}{path}", headers=headers, data=body, timeout=120)
+        return requests.post(
+            f"{base}{path}", headers=headers, data=body, timeout=120, allow_redirects=False
+        )
+
+    def parse_json(resp):
+        try:
+            parsed = resp.json()
+        except ValueError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
 
     def fail(resp):
-        try:
-            data = resp.json()
-        except ValueError:
-            data = {}
+        data = parse_json(resp)
         if resp.status_code == 403 and data.get("error") == "email_required":
             print("Error: this key has no email; add one or use POST /keys/recover", file=sys.stderr)
             sys.exit(3)
@@ -3704,12 +3907,13 @@ def _handle_key_rotate(args, public_key: str, secret_key: str):
             print("Error: no rotation in progress; run: un key --rotate", file=sys.stderr)
             sys.exit(2)
         resp = post(args.otp.strip(), challenge)
-        challenge_file.unlink(missing_ok=True)
+        if 200 <= resp.status_code < 300 or resp.status_code in (404, 410):
+            challenge_file.unlink(missing_ok=True)
     else:
         resp = post()
         if resp.status_code == 428:
-            challenge = (resp.json() or {}).get("challenge_id", "")
-            if sys.stdin.isatty():
+            challenge = str(parse_json(resp).get("challenge_id") or "")
+            if sys.stdin and getattr(sys.stdin, "isatty", lambda: False)():
                 print("One-time code emailed to the key owner.", file=sys.stderr)
                 print("Code: ", end="", file=sys.stderr, flush=True)
                 otp = sys.stdin.readline().strip()
@@ -3719,23 +3923,31 @@ def _handle_key_rotate(args, public_key: str, secret_key: str):
                 resp = post(otp, challenge)
             else:
                 unsandbox_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-                fd = os.open(challenge_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                with os.fdopen(fd, "w") as f:
-                    f.write(challenge)
-                os.chmod(challenge_file, 0o600)
+                try:
+                    os.chmod(unsandbox_dir, 0o700)
+                except OSError:
+                    pass
+                _write_private_atomic(challenge_file, challenge)
                 print("One-time code emailed to the key owner. Finish with: un key --rotate --otp CODE")
                 return
 
     if resp.status_code != 200:
         fail(resp)
-    new_secret = (resp.json() or {}).get("secret")
+    new_secret = parse_json(resp).get("secret")
     if not new_secret:
         print("Error: API returned no secret", file=sys.stderr)
         sys.exit(4)
 
-    csv_path = _credentials_csv_path(args)
-    if csv_path and _rewrite_accounts_csv(csv_path, public_key, new_secret):
-        print(f"Secret rotated. Updated {csv_path} (public key {public_key}).")
+    updated_path = None
+    try:
+        csv_path = _credentials_csv_path(args)
+        if csv_path and _rewrite_accounts_csv(csv_path, public_key, new_secret):
+            updated_path = csv_path
+    except Exception as exc:
+        print(f"Warning: failed to update accounts.csv: {exc}", file=sys.stderr)
+
+    if updated_path:
+        print(f"Secret rotated. Updated {updated_path} (public key {public_key}).")
     else:
         print(f"New secret (shown once, store it now): {new_secret}")
         print("Warning: UNSANDBOX_SECRET_KEY / -k still hold the old, now invalid, secret.")

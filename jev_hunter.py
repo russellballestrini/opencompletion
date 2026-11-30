@@ -396,12 +396,13 @@ def place_ships(rng=random, ships=SHIPS):
     -1, the activity's board shape."""
     board = [-1] * CELLS
     for name, size in ships.items():
-        while True:
-            cells = rng.choice(placements(size))
-            if all(board[c] == -1 for c in cells):
-                for c in cells:
-                    board[c] = name
-                break
+        legal = [
+            cells for cells in placements(size) if all(board[c] == -1 for c in cells)
+        ]
+        if not legal:
+            raise ValueError(f"no legal placement for {name} (size {size})")
+        for c in rng.choice(legal):
+            board[c] = name
     return board
 
 
@@ -414,6 +415,8 @@ def play(board, rng=random, use_classifier=False, ships=SHIPS):
             shots, hits, sunk_cells, remaining, rng=rng, use_classifier=use_classifier
         )
         shot = r["shot"]
+        if shot is None:
+            break
         shots.append(shot)
         if board[shot] != -1:
             hits.append(shot)
@@ -428,6 +431,8 @@ def play(board, rng=random, use_classifier=False, ships=SHIPS):
 def benchmark(games=200, seed=0, use_classifier=False):
     """Mean, median, min & max shots to sink a random fleet over `games`
     boards. Grid only unless `use_classifier`."""
+    if games <= 0:
+        return dict(games=0, mean=None, median=None, min=None, max=None)
     rng = random.Random(seed)
     results = sorted(play(place_ships(rng), rng, use_classifier) for _ in range(games))
     return dict(

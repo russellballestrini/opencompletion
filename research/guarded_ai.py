@@ -17,8 +17,9 @@ from activity_utils import (
     strip_reasoning,
 )
 
-# Global model-client mapping
+# Global model-client mapping (populated lazily on first non-MODEL_X lookup)
 MODEL_CLIENT_MAP = {}
+_model_map_initialized = False
 
 # Numbers of every configured MODEL_ENDPOINT_x, in order; used as the
 # fallback chain when a requested endpoint is down or unconfigured.
@@ -58,6 +59,8 @@ def endpoint_is_healthy(client, base_url):
 
 def initialize_model_map():
     """Initialize the model-client mapping from environment variables"""
+    global _model_map_initialized
+    _model_map_initialized = True
     # Load endpoints from environment variables
     for i in range(1000):  # Support up to 1000 endpoints
         endpoint_key = f"MODEL_ENDPOINT_{i}"
@@ -69,9 +72,9 @@ def initialize_model_map():
         if endpoint and api_key:
             try:
                 client = get_client_for_endpoint(endpoint, api_key)
-                # Query endpoint for available models
+                # Query endpoint for available models with a bounded timeout
                 try:
-                    response = client.models.list()
+                    response = client.models.list(timeout=5.0)
                     model_list = response.data
                     print(f"[DEBUG] {endpoint} listed {len(model_list)} models")
                     for m in model_list:
@@ -154,6 +157,10 @@ def get_openai_client_and_model(model_name=None):
         print(f"Warning: no MODEL_x endpoints configured for {model_name}")
         return None, model_name
 
+    # Lazy-initialize model map only when resolving a direct model name
+    if not MODEL_CLIENT_MAP and not _model_map_initialized:
+        initialize_model_map()
+
     # Try to find client for specific model name
     for stored_model, (client, base_url) in MODEL_CLIENT_MAP.items():
         if model_name in stored_model or stored_model == model_name:
@@ -172,10 +179,6 @@ def get_openai_client_and_model(model_name=None):
     return client, model_name
 
 
-# Initialize the model mapping on startup
-initialize_model_map()
-
-
 # Load the YAML activity file
 def load_yaml_activity(file_path):
     with open(file_path, "r") as file:
@@ -184,11 +187,12 @@ def load_yaml_activity(file_path):
 
 def _categorize_messages(question, response, buckets, tokens_for_ai):
     bucket_list = ", ".join([str(bucket) for bucket in buckets])
-    if "ANALYSIS:" in tokens_for_ai and "BUCKET:" in tokens_for_ai:
-        system_content = f"{tokens_for_ai}"
+    tokens = tokens_for_ai or ""
+    if "ANALYSIS:" in tokens and "BUCKET:" in tokens:
+        system_content = f"{tokens}"
         user_content = f"Question: {question}\nResponse: {response}"
     else:
-        system_content = f"{tokens_for_ai} Categorize the following response into one of the following buckets: {bucket_list}. Return ONLY a bucket label."
+        system_content = f"{tokens} Categorize the following response into one of the following buckets: {bucket_list}. Return ONLY a bucket label."
         user_content = f"Question: {question}\nResponse: {response}\n\nCategory:"
     return [
         {"role": "system", "content": system_content},
@@ -225,6 +229,8 @@ def categorize_response(question, response, buckets, tokens_for_ai, model="MODEL
 
     try:
         client, model_name = get_openai_client_and_model(model)
+        if client is None:
+            return f"Error: no client configured for {model_name}"
         completion = create_completion_skip_thinking(
             client,
             model=model_name,
@@ -232,7 +238,8 @@ def categorize_response(question, response, buckets, tokens_for_ai, model="MODEL
             max_tokens=150,
             temperature=0,
         )
-        full_response = strip_reasoning(completion.choices[0].message.content.strip())
+        raw_content = (completion.choices[0].message.content or "").strip()
+        full_response = strip_reasoning(raw_content)
         category = _category_from_reply(full_response)
         resolved = resolve_bucket(category, buckets)
         if resolved is not None:
@@ -244,27 +251,43 @@ def categorize_response(question, response, buckets, tokens_for_ai, model="MODEL
         return f"Error: {e}"
 
 
-# Generate AI feedback
+# Generate model feedback
 def generate_ai_feedback(
-    category, question, user_response, tokens_for_ai, metadata, model="MODEL_1"
+    category,
+    question,
+    user_response,
+    tokens_for_ai,
+    metadata,
+    model="MODEL_1",
+    new_metadata=None,
 ):
+    tokens = tokens_for_ai or ""
+    user_content = (
+        f"Question: {question}\nResponse: {user_response}\n"
+        f"Category: {category},\nMetadata: {metadata}"
+    )
+    if new_metadata is not None:
+        user_content += f"\nNew Metadata: {new_metadata}"
     messages = [
         {
             "role": "system",
-            "content": f"{tokens_for_ai} Generate a human-readable feedback message based on the following:",
+            "content": f"{tokens} Generate a human-readable feedback message based on the following:",
         },
         {
             "role": "user",
-            "content": f"Question: {question}\nResponse: {user_response}\nCategory: {category},\nMetadata: {metadata}",
+            "content": user_content,
         },
     ]
 
     try:
         client, model_name = get_openai_client_and_model(model)
+        if client is None:
+            return f"Error: no client configured for {model_name}"
         completion = create_completion_skip_thinking(
             client, model=model_name, messages=messages, max_tokens=250, temperature=0.7
         )
-        feedback = strip_reasoning(completion.choices[0].message.content.strip())
+        raw_content = (completion.choices[0].message.content or "").strip()
+        feedback = strip_reasoning(raw_content)
         return feedback
     except Exception as e:
         return f"Error: {e}"
@@ -280,10 +303,14 @@ def provide_feedback(
     tokens_for_ai,
     metadata,
     model="MODEL_1",
+    new_metadata=None,
 ):
     feedback = ""
     if "ai_feedback" in transition:
-        tokens_for_ai += f" Provide the feedback in {user_language}. {transition['ai_feedback'].get('tokens_for_ai', '')}."
+        extra = (transition["ai_feedback"] or {}).get("tokens_for_ai") or ""
+        tokens_for_ai = (
+            tokens_for_ai or ""
+        ) + f" Provide the feedback in {user_language}. {extra}."
 
         # Filter metadata for feedback if metadata_feedback_filter is specified
         feedback_metadata = metadata
@@ -291,8 +318,15 @@ def provide_feedback(
             filter_keys = transition["metadata_feedback_filter"]
             feedback_metadata = {k: v for k, v in metadata.items() if k in filter_keys}
 
+        kwargs = {"new_metadata": new_metadata} if new_metadata is not None else {}
         ai_feedback = generate_ai_feedback(
-            category, question, user_response, tokens_for_ai, feedback_metadata, model
+            category,
+            question,
+            user_response,
+            tokens_for_ai,
+            feedback_metadata,
+            model,
+            **kwargs,
         )
         feedback += f"\n\nAI Feedback: {ai_feedback}"
 
@@ -322,6 +356,7 @@ def provide_feedback_prompts(
     metadata,
     legacy_tokens_for_ai="",
     model="MODEL_1",
+    new_metadata=None,
 ):
     """Generate feedback from multiple prompts"""
     feedback_messages = []
@@ -332,7 +367,7 @@ def provide_feedback_prompts(
 
     for prompt in feedback_prompts:
         prompt_name = prompt.get("name", "unnamed")
-        tokens_for_ai = prompt.get("tokens_for_ai", "")
+        tokens_for_ai = prompt.get("tokens_for_ai") or ""
 
         # Apply per-prompt metadata filtering if specified
         prompt_metadata = full_metadata
@@ -355,9 +390,10 @@ def provide_feedback_prompts(
         # Add language instruction
         tokens_for_ai += f" Provide the feedback in {user_language}."
 
-        # Add transition-specific AI feedback if present
+        # Add transition-specific feedback instructions if present
         if "ai_feedback" in transition:
-            tokens_for_ai += f" {transition['ai_feedback'].get('tokens_for_ai', '')}"
+            extra = (transition["ai_feedback"] or {}).get("tokens_for_ai") or ""
+            tokens_for_ai += f" {extra}"
 
         # Determine user_response for this prompt based on metadata filtering
         filtered_user_response = user_response
@@ -367,6 +403,7 @@ def provide_feedback_prompts(
         ):
             filtered_user_response = ""  # Remove user response if not in filter
 
+        kwargs = {"new_metadata": new_metadata} if new_metadata is not None else {}
         ai_feedback = generate_ai_feedback(
             category,
             question,
@@ -374,6 +411,7 @@ def provide_feedback_prompts(
             tokens_for_ai,
             prompt_metadata,
             model,
+            **kwargs,
         )
 
         # Only add feedback if it has content and isn't exactly the STFU token
@@ -386,8 +424,10 @@ def provide_feedback_prompts(
 
 
 def execute_processing_script(metadata, script):
-    # Prepare the environment for the script
-    # Use the same dict for both globals and locals to support comprehensions
+    # SECURITY: This simulator executes arbitrary Python from an activity
+    # YAML's processing_script field via exec() with full builtins. Only run
+    # trusted activity YAML files here.
+    # Use the same dict for both globals and locals to support comprehensions.
     script_env = {
         "__builtins__": __builtins__,
         "metadata": metadata,
@@ -402,25 +442,23 @@ def execute_processing_script(metadata, script):
 
 
 def get_next_section_and_step(activity_content, current_section_id, current_step_id):
-    for section in activity_content["sections"]:
-        if section["section_id"] == current_section_id:
-            for i, step in enumerate(section["steps"]):
-                if step["step_id"] == current_step_id:
-                    if i + 1 < len(section["steps"]):
-                        return section["section_id"], section["steps"][i + 1]["step_id"]
-                    else:
-                        # Move to the next section
-                        next_section_index = (
-                            activity_content["sections"].index(section) + 1
-                        )
-                        if next_section_index < len(activity_content["sections"]):
-                            next_section = activity_content["sections"][
-                                next_section_index
-                            ]
+    sections = (activity_content or {}).get("sections") or []
+    for sec_idx, section in enumerate(sections):
+        if section.get("section_id") == current_section_id:
+            steps = section.get("steps") or []
+            for i, step in enumerate(steps):
+                if step.get("step_id") == current_step_id:
+                    if i + 1 < len(steps):
+                        return section["section_id"], steps[i + 1]["step_id"]
+                    # Move to the next non-empty section
+                    for next_section in sections[sec_idx + 1 :]:
+                        next_steps = next_section.get("steps") or []
+                        if next_steps:
                             return (
                                 next_section["section_id"],
-                                next_section["steps"][0]["step_id"],
+                                next_steps[0]["step_id"],
                             )
+                    return None, None
     return None, None
 
 
@@ -442,10 +480,13 @@ def translate_text(text, target_language, model="MODEL_1"):
 
     try:
         client, model_name = get_openai_client_and_model(model)
+        if client is None:
+            return f"Error: no client configured for {model_name}"
         completion = create_completion_skip_thinking(
             client, model=model_name, messages=messages, max_tokens=500, temperature=0.7
         )
-        translation = strip_reasoning(completion.choices[0].message.content.strip())
+        raw_content = (completion.choices[0].message.content or "").strip()
+        translation = strip_reasoning(raw_content)
         return translation
     except Exception as e:
         return f"Error: {e}"
@@ -487,6 +528,7 @@ class TerminalIO(activity_engine.ActivityIO):
         json_new_metadata,
         model,
     ):
+        new_metadata = json.loads(json_new_metadata) if json_new_metadata else None
         return provide_feedback(
             transition,
             bucket,
@@ -496,6 +538,7 @@ class TerminalIO(activity_engine.ActivityIO):
             tokens_for_ai,
             json.loads(json_metadata),
             model,
+            new_metadata=new_metadata,
         )
 
     def feedback_prompts(
@@ -512,6 +555,7 @@ class TerminalIO(activity_engine.ActivityIO):
         legacy_tokens,
         model,
     ):
+        new_metadata = json.loads(json_new_metadata) if json_new_metadata else None
         return provide_feedback_prompts(
             transition,
             bucket,
@@ -522,6 +566,7 @@ class TerminalIO(activity_engine.ActivityIO):
             json.loads(json_metadata),
             legacy_tokens,
             model,
+            new_metadata=new_metadata,
         )
 
     def run_script(self, metadata, script):
@@ -536,7 +581,10 @@ def simulate_activity(yaml_file_path):
     """Play an activity in this terminal: each answer typed goes through our
     activity engine exactly as a chat room's would."""
     content = load_yaml_activity(yaml_file_path)
-    first = content["sections"][0]
+    sections = (content or {}).get("sections") or []
+    first = next((s for s in sections if s.get("steps")), None)
+    if first is None:
+        raise ValueError(f"Activity {yaml_file_path!r} has no sections with steps")
     state = activity_engine.MemoryState(
         first["section_id"],
         first["steps"][0]["step_id"],
@@ -561,6 +609,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Simulate an activity.")
     parser.add_argument(
         "yaml_file_path",
+        nargs="?",
         type=str,
         help="Path to the activity YAML file",
         default="activity0.yaml",

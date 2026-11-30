@@ -86,7 +86,28 @@ def _transient(error):
     return status in TRANSIENT_STATUSES
 
 
-def _patiently(call, deadline, *args):
+class _Stopped(RuntimeError):
+    """Raised internally when Stop is pressed while waiting on a sandbox."""
+
+
+def _sleep_until(seconds, stopped=None):
+    """Sleep up to `seconds`, slicing to <=1s when a `stopped` callback is supplied."""
+    remaining = max(0.0, float(seconds))
+    if stopped is None:
+        if remaining > 0:
+            gevent.sleep(remaining)
+        return
+    while remaining > 0:
+        if stopped():
+            raise _Stopped("stopped: Stop was pressed")
+        step = min(1.0, remaining)
+        gevent.sleep(step)
+        remaining -= step
+    if stopped():
+        raise _Stopped("stopped: Stop was pressed")
+
+
+def _patiently(call, deadline, *args, stopped=None):
     """call(*args), retrying transient failures with backoff until deadline."""
     delay = 2
     while True:
@@ -96,7 +117,7 @@ def _patiently(call, deadline, *args):
             if not _transient(e) or time.time() + delay > deadline:
                 raise
             print(f"[WARN] unsandbox blip ({e}); retrying in {delay}s")
-            gevent.sleep(delay)
+            _sleep_until(delay, stopped=stopped)
             delay = min(delay * 2, 30)
 
 
@@ -279,6 +300,8 @@ def _in_turn(context, call, kind="turn"):
             told = True
     try:
         return call()
+    except _Stopped:
+        return dict(STOPPED)
     finally:
         lock.release()
 
@@ -306,15 +329,18 @@ def _unfreeze(service_id):
         print(f"[WARN] sandbox {service_id}: {said.strip()[:200]}; waiting")
 
 
-def _wait_running(service_id):
+def _wait_running(service_id, stopped=None):
     """Until the service is running. One asleep (frozen or stopped by
     unsandbox, whatever our row says) is woken, once; any other state
     (upgrading, starting, unfreezing) is waited out, an upgrade longer."""
     start = time.time()
     deadline = start + READY_TIMEOUT_S
     woken = False
+    state = None
     while time.time() < deadline:
-        state = _state(_patiently(un.get_service, deadline, service_id))
+        state = _state(
+            _patiently(un.get_service, deadline, service_id, stopped=stopped)
+        )
         if state == "running":
             return
         if state in ("error", "failed", "destroyed"):
@@ -325,8 +351,14 @@ def _wait_running(service_id):
             woken = True
         if state in UPGRADING:
             deadline = max(deadline, start + UPGRADE_TIMEOUT_S)
-        gevent.sleep(2)
+        _sleep_until(2, stopped=stopped)
     raise RuntimeError(f"sandbox did not start in time (last state: {state})")
+
+
+def _call_wait_running(service_id, stopped=None):
+    if stopped is not None:
+        return _wait_running(service_id, stopped=stopped)
+    return _wait_running(service_id)
 
 
 # How long a new chat waits for a sandbox slot when the account is full:
@@ -337,11 +369,14 @@ def _wait_running(service_id):
 SLOT_WAIT_S = 300
 
 
-def _new_service(context):
+def _new_service(context, stopped=None):
+    is_stopped = stopped if stopped is not None else getattr(context, "stopped", None)
     name = f"oc-{context.room_id}-{secrets.token_hex(3)}"
     deadline = time.time() + SLOT_WAIT_S
     told = False
     while True:
+        if is_stopped and is_stopped():
+            raise _Stopped("stopped: Stop was pressed")
         try:
             service = un.create_service(
                 name=name,
@@ -361,11 +396,18 @@ def _new_service(context):
                 )
                 told = True
             print(f"[WARN] no sandbox slot for {name}; retrying in {wait}s")
-            gevent.sleep(wait)
+            _sleep_until(wait, stopped=is_stopped)
     service_id = service.get("service_id") or service.get("id")
     if not service_id:
         raise RuntimeError("unsandbox made no sandbox")
     return service_id, name
+
+
+def _call_new_service(context):
+    stopped = getattr(context, "stopped", None)
+    if stopped is not None:
+        return _new_service(context, stopped=stopped)
+    return _new_service(context)
 
 
 def _slot_wait(error):
@@ -387,7 +429,7 @@ def _slot_wait(error):
 
 
 def _create(context):
-    service_id, name = _new_service(context)
+    service_id, name = _call_new_service(context)
     sandbox = Sandbox(
         room_id=context.room_id,
         service_id=service_id,
@@ -396,20 +438,30 @@ def _create(context):
         created_by=context.email,
     )
     db.session.add(sandbox)
-    db.session.commit()
+    try:
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        _delete_service_best_effort(service_id, "db commit failed during _create")
+        raise
     return sandbox
 
 
 def _recreate(sandbox, context):
     """A chat whose sandbox was destroyed gets a fresh one, in its row, &
     the first result from it says so (see `fresh_note`)."""
-    fresh = _new_service(context)
-    sandbox.service_id, sandbox.name = fresh
+    service_id, name = _call_new_service(context)
+    sandbox.service_id, sandbox.name = service_id, name
     sandbox.state = "running"
     sandbox.token_sha256 = None
     sandbox.model = None
     sandbox.delegate_session_id = None
-    db.session.commit()
+    try:
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        _delete_service_best_effort(service_id, "db commit failed during _recreate")
+        raise
     _fresh[sandbox.id] = True
     return sandbox
 
@@ -490,7 +542,7 @@ def ready(context):
         sandbox = _recreate(sandbox, context)
     # _wait_running asks unsandbox what it really is & wakes it only if it
     # is asleep (not mid-upgrade); mark running only after wake succeeds.
-    _wait_running(sandbox.service_id)
+    _call_wait_running(sandbox.service_id, getattr(context, "stopped", None))
     sandbox.state = "running"
     sandbox.last_used_at = time.time()
     db.session.commit()
@@ -543,13 +595,47 @@ def freeze_if_idle(sandbox_id, app=None):
             turn_lock.release()
 
 
+_SERVICE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _validate_service_id(service_id):
+    """Ensure a service id is a single safe URL path segment before
+    interpolating it into /services/{service_id}."""
+    if not isinstance(service_id, str) or not service_id:
+        raise ValueError(f"invalid sandbox service_id: {service_id!r}")
+    validator = getattr(un, "_validate_path_segment", None)
+    if callable(validator):
+        return validator(service_id, "service_id")
+    if (
+        service_id in (".", "..")
+        or ".." in service_id
+        or not _SERVICE_ID_RE.match(service_id)
+    ):
+        raise ValueError(f"invalid sandbox service_id: {service_id!r}")
+    return service_id
+
+
+def _delete_service_best_effort(service_id, why):
+    """Best-effort remote DELETE for an unpersisted or leaked service."""
+    try:
+        safe_id = _validate_service_id(service_id)
+        un._make_request("DELETE", f"/services/{safe_id}", *_keys())
+    except Exception as e:  # noqa: BLE001 — best-effort cleanup
+        print(f"[WARN] could not delete leaked service {service_id} ({why}): {e}")
+
+
 def destroy(sandbox, why):
     """Destroy a sandbox's unsandbox service & mark its row destroyed. A
     plain signed DELETE: un.delete_service would ask for a sudo code on a
     428 with input(), which a server can't answer. True when it went (or
     was already gone); False leaves it for the hourly sweep to retry."""
     try:
-        un._make_request("DELETE", f"/services/{sandbox.service_id}", *_keys())
+        safe_id = _validate_service_id(sandbox.service_id)
+    except ValueError as e:
+        print(f"[WARN] refusing to destroy sandbox {sandbox.name} ({why}): {e}")
+        return False
+    try:
+        un._make_request("DELETE", f"/services/{safe_id}", *_keys())
     except Exception as e:  # noqa: BLE001 — kept, & said so
         response = getattr(e, "response", None)
         status = getattr(response, "status_code", None)
@@ -582,6 +668,12 @@ def forget_room(room_id, sandbox_id=None):
     destroy_pending, detached from the chat & its token dead, so the hourly
     sweep retries it: it used to be logged & forgotten, left running with
     nothing on our side that knew it existed (2026-10-31)."""
+    turn_lock = (
+        _locks.setdefault((room_id, "turn"), BoundedSemaphore(1))
+        if room_id is not None
+        else None
+    )
+    acquired = turn_lock.acquire(blocking=False) if turn_lock is not None else False
     try:
         sandbox = (
             db.session.get(Sandbox, sandbox_id)
@@ -590,14 +682,23 @@ def forget_room(room_id, sandbox_id=None):
         )
         if sandbox is None:
             return
-        if sandbox.state == "destroyed" or destroy(sandbox, "its chat was deleted"):
-            db.session.delete(sandbox)
+        if acquired or turn_lock is None:
+            if sandbox.state == "destroyed" or destroy(sandbox, "its chat was deleted"):
+                db.session.delete(sandbox)
+            else:
+                sandbox.room_id = None
+                sandbox.state = "destroy_pending"
+                sandbox.token_sha256 = None
         else:
+            # A turn is active in this sandbox; detach and mark pending so the
+            # hourly sweep destroys it once idle instead of racing mid-command.
             sandbox.room_id = None
             sandbox.state = "destroy_pending"
             sandbox.token_sha256 = None
         db.session.commit()
     finally:
+        if acquired and turn_lock is not None:
+            turn_lock.release()
         for kind in ("turn", "delegate"):
             lock = _locks.get((room_id, kind))
             if lock is not None and not lock.locked():
@@ -623,12 +724,41 @@ def sweep(app=None):
         if not days:
             return destroyed
         cutoff = time.time() - days * 86400
-        stale = Sandbox.query.filter(
-            Sandbox.state.in_(("frozen", "running")),
-            Sandbox.last_used_at < cutoff,
-        ).all()
-        for sandbox in stale:
-            destroyed += destroy(sandbox, f"unused for {days:g} days")
+        stale_ids = [
+            row.id
+            for row in Sandbox.query.filter(
+                Sandbox.state.in_(("frozen", "running")),
+                Sandbox.last_used_at < cutoff,
+            ).all()
+        ]
+        for sandbox_id in stale_ids:
+            sandbox = db.session.get(Sandbox, sandbox_id)
+            if sandbox is None or sandbox.state not in ("frozen", "running"):
+                continue
+            room_id = sandbox.room_id
+            turn_lock = None
+            if room_id is not None:
+                delegate_lock = _locks.get((room_id, "delegate"))
+                if delegate_lock is not None and delegate_lock.locked():
+                    continue
+                turn_lock = _locks.setdefault((room_id, "turn"), BoundedSemaphore(1))
+                if not turn_lock.acquire(blocking=False):
+                    continue
+            try:
+                if room_id is not None:
+                    delegate_lock = _locks.get((room_id, "delegate"))
+                    if delegate_lock is not None and delegate_lock.locked():
+                        continue
+                db.session.expire_all()
+                sandbox = db.session.get(Sandbox, sandbox_id)
+                if sandbox is None or sandbox.state not in ("frozen", "running"):
+                    continue
+                if (sandbox.last_used_at or 0) >= time.time() - days * 86400:
+                    continue
+                destroyed += destroy(sandbox, f"unused for {days:g} days")
+            finally:
+                if turn_lock is not None:
+                    turn_lock.release()
     return destroyed
 
 
@@ -694,9 +824,20 @@ def _execute(sandbox, command, timeout_s, on_job=None, job_id=None):
             return _wait_job(job["job_id"], timeout_s + 30)
         return job
     finally:
-        sandbox.last_used_at = time.time()
-        db.session.commit()
-        gevent.spawn_later(policy.sandbox_idle() + 1, freeze_if_idle, sandbox.id)
+        sandbox_id = sandbox.id
+        try:
+            if sandbox in db.session:
+                db.session.expire(sandbox)
+            current = db.session.get(Sandbox, sandbox_id)
+            if current is not None:
+                current.last_used_at = time.time()
+                db.session.commit()
+                gevent.spawn_later(
+                    policy.sandbox_idle() + 1, freeze_if_idle, current.id
+                )
+        except Exception as e:  # noqa: BLE001 — never mask command result
+            db.session.rollback()
+            print(f"[WARN] could not update sandbox {sandbox_id} last_used_at: {e}")
 
 
 def shell(context, command):
@@ -775,7 +916,7 @@ def _write_file(context, path, content):
             )
     placed = _execute(
         sandbox,
-        f'test "$(sha256sum {part} | cut -d" " -f1)" = {digest} '
+        f'test "$(sha256sum < {part} | cut -d" " -f1)" = {digest} '
         f"&& mv -f {part} {quoted} && echo __PLACED__ || "
         f"{{ rm -f {part}; echo __MISMATCH__; }}",
         timeout,
@@ -812,7 +953,7 @@ def _share_file(context, path):
         sandbox,
         f'p={quoted}; if [ -d "$p" ]; then echo __DIR__; '
         f'elif [ ! -f "$p" ]; then echo __MISSING__; '
-        f'else stat -c %s "$p" && sha256sum "$p" | cut -d" " -f1 && '
+        f'else stat -c %s "$p" && sha256sum < "$p" | cut -d" " -f1 && '
         f'(file -b --mime-type "$p" 2>/dev/null || echo); fi',
         policy.sandbox_timeout(),
     )
@@ -920,7 +1061,7 @@ def _put_attachment(context, link, path):
             return {"error": f"writing {path} stopped at byte {start}"}
     placed = _execute(
         sandbox,
-        f'test "$(sha256sum {part} | cut -d" " -f1)" = {attachment.sha256} '
+        f'test "$(sha256sum < {part} | cut -d" " -f1)" = {attachment.sha256} '
         f"&& mv -f {part} {quoted} && echo __PLACED__ || "
         f"{{ rm -f {part}; echo __MISMATCH__; }}",
         timeout,
@@ -1173,11 +1314,12 @@ def _review(context, sandbox, run_dir, task, watch, vitals, log_tail):
         "vitals": vitals or {},
         "log_tail": log_tail,
     }
+    timer = None
     try:
-        with gevent.Timeout(OVERSEER_TIMEOUT_S):
+        with gevent.Timeout(OVERSEER_TIMEOUT_S) as timer:
             said = context.oversee(digest)
-    except BaseException as e:  # noqa: BLE001 — a review is optional; Timeout too
-        if isinstance(e, (KeyboardInterrupt, SystemExit)):
+    except (Exception, gevent.Timeout) as e:  # noqa: BLE001 — a review is optional
+        if isinstance(e, gevent.Timeout) and e is not timer:
             raise
         print(f"[WARN] overseer review skipped: {e or 'timed out'}")
         said = None
@@ -1399,11 +1541,11 @@ class _DelegateRun:
         sandbox = db.session.get(Sandbox, resumed.get("sandbox_id"))
         if sandbox is None or sandbox.state in ("destroyed", "destroy_pending"):
             return {"error": "the sandbox this run was in is gone"}
-        _wait_running(sandbox.service_id)
+        armed.update(sandbox_id=sandbox.id, token_sha256=resumed.get("token_sha256"))
+        _call_wait_running(sandbox.service_id, getattr(self.context, "stopped", None))
         if sandbox.state != "running":
             sandbox.state = "running"
             db.session.commit()
-        armed.update(sandbox_id=sandbox.id, token_sha256=resumed.get("token_sha256"))
         self.sandbox = sandbox
         self.model = self.context.model or sandbox.model
         self.run_dir = resumed["run_dir"]
@@ -1454,7 +1596,13 @@ class _DelegateRun:
         return bool(self.deadline) and time.time() > self.deadline
 
     def _kill(self):
-        _execute(self.sandbox, self.stop, 30)
+        try:
+            _execute(self.sandbox, self.stop, 30)
+        except Exception as e:  # noqa: BLE001 — teardown must complete cleanly
+            print(
+                f"[WARN] could not stop delegate in sandbox "
+                f"{getattr(self.sandbox, 'name', self.sandbox)}: {e}"
+            )
 
     def follow(self):
         """Poll the run until it ends; its result."""
@@ -1530,7 +1678,9 @@ class _DelegateRun:
                 self.context.progress(
                     "The sandbox stopped mid-run; starting uncloseai-cli again."
                 )
-            _wait_running(self.sandbox.service_id)
+            _call_wait_running(
+                self.sandbox.service_id, getattr(self.context, "stopped", None)
+            )
             if self.watch.session_id:
                 self.session["id"] = self.watch.session_id
             elif not self.session.get("id"):

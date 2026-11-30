@@ -7,6 +7,7 @@ particularly battleship configurations and other interactive activities.
 It validates structure, syntax, Python code blocks, and logical consistency.
 """
 
+import math
 import yaml
 import re
 import sys
@@ -893,9 +894,14 @@ class ActivityYAMLValidator:
         metadata_fields = [
             "metadata_add",
             "metadata_tmp_add",
+            "metadata_append",
+            "metadata_tmp_append",
+            "metadata_random",
+            "metadata_tmp_random",
             "metadata_remove",
             "metadata_clear",
             "metadata_feedback_filter",
+            "metadata_conditions",
             "metadata_weighted_random",  # v2.0
             "metadata_tmp_weighted_random",  # v2.0
         ]
@@ -932,6 +938,22 @@ class ActivityYAMLValidator:
                         self.errors.append(
                             f"Section {section_id}, step {step_id}, bucket {bucket}: '{field}' must be a string or list of strings"
                         )
+                elif field in (
+                    "metadata_weighted_random",
+                    "metadata_tmp_weighted_random",
+                ):
+                    self._validate_weighted_random(
+                        transition[field], field, bucket, section_id, step_id
+                    )
+                elif field in ("metadata_random", "metadata_tmp_random"):
+                    if not isinstance(transition[field], dict):
+                        self.errors.append(
+                            f"Section {section_id}, step {step_id}, bucket {bucket}: '{field}' must be a dictionary"
+                        )
+                    elif not transition[field]:
+                        self.errors.append(
+                            f"Section {section_id}, step {step_id}, bucket {bucket}: '{field}' must not be empty"
+                        )
                 else:
                     if not isinstance(transition[field], dict):
                         self.errors.append(
@@ -939,11 +961,15 @@ class ActivityYAMLValidator:
                         )
 
         # Validate other transition fields
-        for script_flag in ("run_processing_script", "run_post_script"):
-            if script_flag in transition:
-                if not isinstance(transition[script_flag], bool):
+        for bool_flag in (
+            "run_processing_script",
+            "run_post_script",
+            "counts_as_attempt",
+        ):
+            if bool_flag in transition:
+                if not isinstance(transition[bool_flag], bool):
                     self.errors.append(
-                        f"Section {section_id}, step {step_id}, bucket {bucket}: '{script_flag}' must be boolean"
+                        f"Section {section_id}, step {step_id}, bucket {bucket}: '{bool_flag}' must be boolean"
                     )
 
         if "ai_feedback" in transition:
@@ -973,6 +999,62 @@ class ActivityYAMLValidator:
                 # v2.0: content_blocks can be strings or dicts with text/show_if
                 self._validate_content_blocks(
                     transition["content_blocks"], section_id, f"{step_id}:{bucket}"
+                )
+
+    def _validate_weighted_random(
+        self,
+        mapping: Any,
+        field: str,
+        bucket: str,
+        section_id: str,
+        step_id: str,
+    ):
+        """Validate metadata_weighted_random / metadata_tmp_weighted_random."""
+        prefix = f"Section {section_id}, step {step_id}, bucket {bucket}"
+        if not isinstance(mapping, dict):
+            self.errors.append(f"{prefix}: '{field}' must be a dictionary")
+            return
+        for key, options in mapping.items():
+            if not isinstance(options, list) or not options:
+                self.errors.append(
+                    f"{prefix}: '{field}.{key}' must be a non-empty list of {{value, weight}} entries"
+                )
+                continue
+            total_weight = 0.0
+            all_weights_valid = True
+            for i, entry in enumerate(options):
+                if not isinstance(entry, dict):
+                    self.errors.append(
+                        f"{prefix}: '{field}.{key}[{i}]' must be a dictionary with 'value' and 'weight'"
+                    )
+                    all_weights_valid = False
+                    continue
+                if "value" not in entry:
+                    self.errors.append(
+                        f"{prefix}: '{field}.{key}[{i}]' missing required field 'value'"
+                    )
+                if "weight" not in entry:
+                    self.errors.append(
+                        f"{prefix}: '{field}.{key}[{i}]' missing required field 'weight'"
+                    )
+                    all_weights_valid = False
+                    continue
+                weight = entry["weight"]
+                if (
+                    isinstance(weight, bool)
+                    or not isinstance(weight, (int, float))
+                    or not math.isfinite(weight)
+                    or weight < 0
+                ):
+                    self.errors.append(
+                        f"{prefix}: '{field}.{key}[{i}].weight' must be a non-negative number"
+                    )
+                    all_weights_valid = False
+                else:
+                    total_weight += weight
+            if all_weights_valid and total_weight <= 0:
+                self.errors.append(
+                    f"{prefix}: '{field}.{key}' weights must sum to a positive number"
                 )
 
     def _validate_hints(

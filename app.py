@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 
 from flask import Flask, render_template, request, jsonify
 from flask_socketio import SocketIO, emit, join_room, leave_room
+from sqlalchemy.exc import IntegrityError
 
 from models import db, Room, UserSession, Message, ActivityState, User, Attachment
 from blob_store import (
@@ -122,6 +123,9 @@ streaming_replies = {}
 # (room_name, model_name) -> count of replies spawned and not yet finished:
 # prevents duplicate concurrent replies before live_replies is populated.
 _inflight_replies = {}
+# (room_name, model_name) -> bounded list of user messages that arrived while a
+# reply was starting up, non-steerable (chat_claude), or handing off.
+_pending_replies = {}
 # Each reply streaming now, by its message id (ReplyStream): a client that
 # joins mid-reply is handed its words so far from here, not from our last save.
 live_replies = {}
@@ -166,13 +170,16 @@ def reject_cross_site_mutations():
         if origin.lower() == "null":
             return jsonify({"error": "Cross-site request rejected"}), 403
         parsed = urlsplit(origin)
-        allowed_hosts = {request.host.lower()}
+        allowed_origins = {(request.scheme.lower(), request.host.lower())}
         pub = tools.policy.public_url()
         if pub:
-            pub_host = urlsplit(pub).netloc.lower()
-            if pub_host:
-                allowed_hosts.add(pub_host)
-        if not parsed.netloc or parsed.netloc.lower() not in allowed_hosts:
+            pub_parsed = urlsplit(pub)
+            if pub_parsed.scheme and pub_parsed.netloc:
+                allowed_origins.add(
+                    (pub_parsed.scheme.lower(), pub_parsed.netloc.lower())
+                )
+        origin_key = (parsed.scheme.lower(), parsed.netloc.lower())
+        if not parsed.scheme or not parsed.netloc or origin_key not in allowed_origins:
             return jsonify({"error": "Cross-site request rejected"}), 403
     return None
 
@@ -298,6 +305,98 @@ def _cached_unhealthy(base_url):
     return healthy is False and time.time() - checked_at < ENDPOINT_HEALTH_TTL
 
 
+# Patterns that must never leak from upstream provider exceptions into chat rooms.
+_SENSITIVE_ERROR_RE = re.compile(
+    r"(?:https?|wss?|s3|postgres(?:ql)?|mysql|sqlite|redis)://"
+    r"|arn:aws[:\w/-]*"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r"|\bsk-[A-Za-z0-9_-]{8,}\b"
+    r"|\bBearer\s+\S+"
+    r"|\b(?:api[_-]?key|secret|token|password|authorization)\s*[:=]"
+    r"|\b(?:\d{1,3}\.){3}\d{1,3}\b"
+    r"|\b(?:localhost|[\w-]+\.(?:com|net|org|io|ai|dev|cloud|internal|local|corp|lan|amazonaws\.com))\b"
+    r"|:\d{2,5}/"
+    r"|/(?:home|var|etc|usr|opt|srv|root|tmp)/"
+    r"|Traceback\b",
+    re.IGNORECASE,
+)
+
+
+def _safe_provider_error(exc, context=""):
+    """Log the full upstream provider exception server-side and return a
+    concise, sanitized summary safe to show in a chat room."""
+    label = f"[ERROR] {context}" if context else "[ERROR] provider error"
+    print(f"{label}: {exc!r}")
+
+    if isinstance(exc, str):
+        text = exc.strip()
+        if (
+            not text
+            or len(text) > 120
+            or "\n" in text
+            or "\r" in text
+            or _SENSITIVE_ERROR_RE.search(text)
+        ):
+            return "upstream provider error"
+        return text
+
+    if isinstance(exc, openai.APITimeoutError):
+        return "upstream request timed out"
+    if isinstance(exc, openai.APIConnectionError):
+        return "upstream connection error"
+
+    status = getattr(exc, "status_code", None)
+    resp = getattr(exc, "response", None)
+    if not isinstance(status, int) and resp is not None and not isinstance(resp, dict):
+        status = getattr(resp, "status_code", None)
+    if isinstance(status, int):
+        if status == 400:
+            raw_msg = getattr(exc, "message", None) or str(exc)
+            detail = " ".join(str(raw_msg).split()).strip()
+            if detail and len(detail) <= 160 and not _SENSITIVE_ERROR_RE.search(detail):
+                return f"upstream HTTP 400: {detail}"
+        return f"upstream HTTP {status}"
+
+    # AWS botocore ClientError carries a structured response dict.
+    if isinstance(resp, dict):
+        meta = resp.get("ResponseMetadata")
+        http_status = meta.get("HTTPStatusCode") if isinstance(meta, dict) else None
+        if isinstance(http_status, int):
+            return f"upstream HTTP {http_status}"
+        err_info = resp.get("Error")
+        code = err_info.get("Code") if isinstance(err_info, dict) else None
+        if isinstance(code, str) and code and not _SENSITIVE_ERROR_RE.search(code):
+            return f"upstream error ({code[:64]})"
+        return "upstream provider error"
+
+    if isinstance(exc, openai.APIError):
+        return "upstream provider error"
+
+    if isinstance(exc, (TimeoutError,)):
+        return "upstream request timed out"
+    if isinstance(exc, (ConnectionError, OSError)):
+        return "upstream connection error"
+
+    mod = type(exc).__module__ or ""
+    if mod.startswith(
+        ("httpx", "httpcore", "requests", "urllib3", "botocore", "boto3", "openai")
+    ):
+        if "timeout" in type(exc).__name__.lower():
+            return "upstream request timed out"
+        return "upstream connection error"
+
+    text = str(exc).strip()
+    if (
+        not text
+        or len(text) > 120
+        or "\n" in text
+        or "\r" in text
+        or _SENSITIVE_ERROR_RE.search(text)
+    ):
+        return "upstream provider error"
+    return text
+
+
 def open_with_failover(openai_client, model_name, open_stream, on_client=None):
     """open_stream(client) starts a completion; if opening the stream fails
     (no connection, a timeout, a 5xx), mark that endpoint down & try the next
@@ -310,6 +409,7 @@ def open_with_failover(openai_client, model_name, open_stream, on_client=None):
     attempts = [(openai_client, given)] + [
         (client, url) for client, url in endpoints if not _same_url(url, given)
     ]
+    last_error = None
     for i, (client, base_url) in enumerate(attempts):
         if i == 0:
             if _cached_unhealthy(base_url) and any(
@@ -324,11 +424,15 @@ def open_with_failover(openai_client, model_name, open_stream, on_client=None):
                 on_client(client)
             return result
         except FAILOVER_ERRORS as e:
+            last_error = e
             mark_endpoint_down(base_url)
             rest = attempts[i + 1 :]
             if not any(endpoint_is_healthy(c, url) for c, url in rest):
                 raise
             print(f"[WARN] {model_name} failed on {base_url} ({e}); trying next")
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError("No healthy model endpoint available")
 
 
 def is_vision_model(model_name: str) -> bool:
@@ -549,7 +653,7 @@ class Recent(OrderedDict):
             self.popitem(last=False)
 
 
-# Cache for fetched external images (URL -> base64 data URL)
+# Cache for fetched external images ((room_id, URL) -> base64 data URL)
 _external_image_cache = Recent(32)
 
 # CORS proxy for ethical fetching (respects robots.txt)
@@ -567,15 +671,16 @@ def find_saved_base64_for_url(external_url: str, room_id: int) -> str | None:
 
     Returns the data URL if found, None otherwise.
     """
-    # Check in-memory cache first
-    if external_url in _external_image_cache:
-        return _external_image_cache[external_url]
+    cache_key = (room_id, external_url)
+    # Check room-scoped in-memory cache first
+    if cache_key in _external_image_cache:
+        return _external_image_cache[cache_key]
 
     # Saved as a blob (indexed by source_url): one lookup, no scan
     saved = Attachment.query.filter_by(room_id=room_id, source_url=external_url).first()
     if saved:
-        _external_image_cache[external_url] = attachment_data_url(saved)
-        return _external_image_cache[external_url]
+        _external_image_cache[cache_key] = attachment_data_url(saved)
+        return _external_image_cache[cache_key]
 
     # Older rooms saved fetched images as base64 inside a message
 
@@ -596,8 +701,8 @@ def find_saved_base64_for_url(external_url: str, room_id: int) -> str | None:
             if img_data:
                 media_type, base64_data = img_data
                 data_url = f"data:{media_type};base64,{base64_data}"
-                # Add to memory cache for faster lookups
-                _external_image_cache[external_url] = data_url
+                # Add to room-scoped memory cache for faster lookups
+                _external_image_cache[cache_key] = data_url
                 print(
                     f"Found saved base64 for {external_url} in message {saved_msg.id}"
                 )
@@ -608,7 +713,9 @@ def find_saved_base64_for_url(external_url: str, room_id: int) -> str | None:
     return None
 
 
-def fetch_external_image_as_base64(image_url: str) -> str | None:
+def fetch_external_image_as_base64(
+    image_url: str, room_id: int | None = None
+) -> str | None:
     """Fetch external image via CORS proxy and convert to base64.
 
     Returns data URL (data:image/...;base64,...) or None on failure.
@@ -616,9 +723,10 @@ def fetch_external_image_as_base64(image_url: str) -> str | None:
     import base64
     import httpx
 
-    # Check cache first
-    if image_url in _external_image_cache:
-        return _external_image_cache[image_url]
+    cache_key = (room_id, image_url)
+    # Check room-scoped cache first
+    if cache_key in _external_image_cache:
+        return _external_image_cache[cache_key]
 
     try:
         # The address is one parameter's value, as 2-vision.js sends it
@@ -653,8 +761,8 @@ def fetch_external_image_as_base64(image_url: str) -> str | None:
             media_type = content_type.split(";")[0]  # Remove charset if present
             data_url = f"data:{media_type};base64,{b64_data}"
 
-            # Cache it
-            _external_image_cache[image_url] = data_url
+            # Cache it scoped by room_id
+            _external_image_cache[cache_key] = data_url
             return data_url
 
     except Exception as e:
@@ -670,7 +778,7 @@ def save_fetched_image_as_message(
     room, found again by source_url. Images over our upload limit are only
     cached in memory. (Older rooms kept these as base64 inside messages;
     find_saved_base64_for_url still reads those.)"""
-    _external_image_cache[external_url] = data_url
+    _external_image_cache[(room_id, external_url)] = data_url
     try:
         if Attachment.query.filter_by(room_id=room_id, source_url=external_url).first():
             return
@@ -733,7 +841,7 @@ def build_message_content(
 
         # Not saved yet - fetch and save
         print(f"[Vision] Fetching external image: {external_url[:80]}...")
-        data_url = fetch_external_image_as_base64(external_url)
+        data_url = fetch_external_image_as_base64(external_url, room_id=room_id)
         if data_url:
             print(f"[Vision] Fetched successfully, saving to room {room_id}...")
             # Save the fetched image as a new message for persistence
@@ -1039,6 +1147,8 @@ routes.register(
     get_openai_client_and_model=get_openai_client_and_model,
     system_users=SYSTEM_USERS,
     stop_requests=stop_requests,
+    streaming_replies=streaming_replies,
+    stop_room=lambda room_name: stop_room(room_name),
     retitle_room=lambda room: retitle_room(room),
     set_room_title=lambda room, title: set_room_title(room, title),
     trail_as_of_now=lambda saved, room_name, resuming=False: trail_as_of_now(
@@ -1379,17 +1489,28 @@ def on_join(data):
         emit("access_denied", {"room_name": room_name}, room=request.sid)
         return
     username = resolve_username(data.get("username"))
-    if existing is None and new_room_refused():
-        return
-    room = get_room(room_name)
-
-    # A room this join made (a /chat/<name> typed in) is its maker's: theirs
-    # signed in, else this browser's (auth.mark_new_room). Joining a room
-    # that already exists never claims it, so a passerby can't delete a
-    # guest's chatroom; its maker claims it by signing in.
     if existing is None:
+        if new_room_refused():
+            return
+        # A room this join made (a /chat/<name> typed in) is its maker's:
+        # theirs signed in, else this browser's (auth.mark_new_room). Insert
+        # directly so a concurrent creator wins atomically and a loser never
+        # claims or enters a room it cannot access.
+        room = Room(name=room_name)
         auth.mark_new_room(room, user)
-        db.session.commit()
+        db.session.add(room)
+        try:
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            room = Room.query.filter_by(name=room_name).first()
+            if room is None:
+                return
+            if room_access_denied(room, user):
+                emit("access_denied", {"room_name": room_name}, room=request.sid)
+                return
+    else:
+        room = existing
 
     # Add the user to the active users list
     room.add_user(username)
@@ -1416,6 +1537,14 @@ def on_join(data):
                     include_self=False,
                 )
             leave_room(old_room_name)
+        elif old_username and old_username != username:
+            other = UserSession.query.filter(
+                UserSession.room_id == room.id,
+                UserSession.username == old_username,
+                UserSession.session_id != request.sid,
+            ).first()
+            if other is None:
+                room.remove_user(old_username)
         prev_session.username = username
         prev_session.room_name = room_name
         prev_session.room_id = room.id
@@ -1714,7 +1843,11 @@ def spends_a_model_call(room, models):
     against ACTIVITY_THROTTLE instead (handle_message)."""
     if room is not None and in_an_activity(room):
         return False
-    return any(model not in (None, "None") for model in models)
+    return any(
+        model not in (None, "None")
+        and not (isinstance(model, str) and not model.strip())
+        for model in models
+    )
 
 
 def refused_over(throttle, what, a_message=False):
@@ -1753,7 +1886,13 @@ def message_limit_error(room, message, models, is_aside=False):
     if room is not None and in_an_activity(room):
         over = over_limit(ACTIVITY_THROTTLE, "activity answers")
         return over[0] if over else None
-    asked = list(dict.fromkeys(m for m in models if m not in (None, "None")))
+    asked = list(
+        dict.fromkeys(
+            m
+            for m in models
+            if m not in (None, "None") and not (isinstance(m, str) and not m.strip())
+        )
+    )
     for _ in asked:
         over = over_limit(MESSAGE_THROTTLE, "messages to models")
         if over:
@@ -1794,6 +1933,8 @@ def handle_message(data):
     model = data.get("model", "None")
     if model is not None and not isinstance(model, str):
         model = "None"
+    elif isinstance(model, str) and not model.strip():
+        model = "None"
     existing = Room.query.filter_by(name=room_name).first()
     if existing is None and not valid_room_name(room_name):
         return
@@ -1815,7 +1956,13 @@ def handle_message(data):
         room = Room(name=room_name)
         auth.mark_new_room(room, user)
         db.session.add(room)
-        db.session.commit()
+        try:
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            room = Room.query.filter_by(name=room_name).first()
+            if room is None or room_access_denied(room, user):
+                return
 
     new_message = Message(
         username=username,
@@ -1965,6 +2112,8 @@ def dispatch_message(
         return
 
     for model in models:
+        if isinstance(model, str) and not model.strip():
+            model = "None"
         if model in (None, "None"):
             continue
         if steer_running_reply(
@@ -1994,6 +2143,16 @@ def dispatch_message(
             continue
         key = (room_name, model)
         if _inflight_replies.get(key, 0) > 0:
+            if message_id is not None:
+                _queue_pending_reply(
+                    room_name,
+                    model,
+                    message_id,
+                    message,
+                    username,
+                    enable_thinking,
+                    tool_context,
+                )
             continue
         emit(
             "chat_message",
@@ -2148,7 +2307,7 @@ def answer_aside(room_name, question, model):
         if reply is not None:
             client, model_name = reply.openai_client, reply.model_name
             turns = list(reply.with_tools)
-        elif model in (None, "None"):
+        elif model in (None, "None") or (isinstance(model, str) and not model.strip()):
             socketio.emit(
                 "chat_message",
                 {
@@ -2174,7 +2333,9 @@ def answer_aside(room_name, question, model):
         answer = answer or "_It had nothing to say._"
     except Exception as e:  # noqa: BLE001 — said in the room
         model_name = locals().get("model_name") or model
-        answer = f"_Could not answer this aside: {e}_"
+        answer = (
+            f"_Could not answer this aside: {_safe_provider_error(e, 'answer_aside')}_"
+        )
     socketio.emit(
         "chat_message",
         {
@@ -2200,6 +2361,8 @@ def steer_running_reply(room_name, model, message_id, message, username, context
     if message_id is None or context is None:
         return None
     for reply in list(live_replies.values()):
+        if not getattr(reply, "steerable", True):
+            continue
         if reply.room_name != room_name or model not in reply.asked_as:
             continue
         # Name & where it runs: a guest's search runs in their browser, an
@@ -2287,7 +2450,176 @@ def reply_once_stop_clears(reply, username, room_name, **kwargs):
         if room_name not in stop_requests:
             break
         socketio.sleep(0.2)
-    return stoppable_reply(reply, username, room_name, **kwargs)
+    model_name = kwargs.get("model_name")
+    key = (room_name, model_name) if model_name else None
+    return stoppable_reply(reply, username, room_name, _inflight_key=key, **kwargs)
+
+
+def _queue_pending_reply(
+    room_name, model, message_id, message, username, enable_thinking, tool_context
+):
+    """Queue a stored user message that arrived while `(room_name, model)` had
+    an in-flight reply not yet accepting steering (startup, chat_claude, or
+    handoff). Bounded to STEER_QUEUE_MAX per (room, model)."""
+    key = (room_name, model)
+    queue = _pending_replies.setdefault(key, [])
+    if any(entry["message_id"] == message_id for entry in queue):
+        return
+    if len(queue) >= STEER_QUEUE_MAX:
+        queue.pop(0)
+    queue.append(
+        {
+            "message_id": message_id,
+            "message": message,
+            "username": username,
+            "enable_thinking": enable_thinking,
+            "tool_context": tool_context,
+            "after_stop": room_name in stop_requests,
+        }
+    )
+
+
+def _clear_pending_replies(room_name, keep_after_stop=False):
+    """Drop queued pending replies for `room_name` (all on delete, or pre-stop
+    entries when Stop is pressed)."""
+    for key in [k for k in _pending_replies if k[0] == room_name]:
+        if keep_after_stop:
+            kept = [e for e in _pending_replies.get(key, []) if e.get("after_stop")]
+            if kept:
+                _pending_replies[key] = kept
+            else:
+                _pending_replies.pop(key, None)
+        else:
+            _pending_replies.pop(key, None)
+
+
+def _drain_pending_to_reply(reply, seen_ids=None):
+    """Hand pending startup messages for `reply` into its steering queue (or
+    discard ones `reply_history` already included)."""
+    seen = seen_ids or set()
+    for model_alias in list(reply.asked_as):
+        key = (reply.room_name, model_alias)
+        pending = _pending_replies.pop(key, None)
+        if not pending:
+            continue
+        remaining = []
+        for entry in pending:
+            if entry["message_id"] in seen:
+                continue
+            if (
+                reply.steerable
+                and entry["tool_context"] is not None
+                and steer_running_reply(
+                    reply.room_name,
+                    model_alias,
+                    entry["message_id"],
+                    entry["message"],
+                    entry["username"],
+                    entry["tool_context"],
+                )
+            ):
+                continue
+            remaining.append(entry)
+        if remaining:
+            _pending_replies[key] = remaining[-STEER_QUEUE_MAX:]
+
+
+def _drain_pending_after_reply(key, stopped):
+    """Spawn one follow-up reply for any messages queued while `key` was
+    in-flight (e.g. during chat_claude or chat_gpt handoff)."""
+    room_name, model = key
+    if _inflight_replies.get(key, 0) > 0:
+        return
+    pending = _pending_replies.pop(key, None)
+    if not pending:
+        return
+    if stopped:
+        pending = [entry for entry in pending if entry.get("after_stop")]
+    if not pending:
+        return
+    with app.app_context():
+        if Room.query.filter_by(name=room_name).first() is None:
+            return
+        visible = []
+        for entry in pending:
+            msg = db.session.get(Message, entry["message_id"])
+            if (
+                msg is not None
+                and msg.deleted_at is None
+                and msg.superseded_by_id is None
+            ):
+                visible.append(entry)
+        pending = visible
+    if not pending:
+        return
+    # If another live reply for this (room, model) is already running (e.g. from
+    # follow_steering), steer into it instead of spawning a duplicate reply.
+    unsteered = []
+    for entry in pending:
+        if entry["tool_context"] is not None and steer_running_reply(
+            room_name,
+            model,
+            entry["message_id"],
+            entry["message"],
+            entry["username"],
+            entry["tool_context"],
+        ):
+            continue
+        unsteered.append(entry)
+    if not unsteered:
+        return
+    last = unsteered[-1]
+    socketio.emit(
+        "chat_message",
+        {
+            "id": notice_id("processing"),
+            "content": "<span id='processing'>Processing...</span>",
+        },
+        room=room_name,
+    )
+    if bedrock.allowed(model):
+        if room_name in stop_requests:
+            gevent.spawn(
+                reply_once_stop_clears,
+                chat_claude,
+                last["username"],
+                room_name,
+                model_name=model,
+            )
+        else:
+            _spawn_reply(chat_claude, last["username"], room_name, model_name=model)
+    else:
+        if room_name in stop_requests:
+            gevent.spawn(
+                reply_once_stop_clears,
+                chat_gpt,
+                last["username"],
+                room_name,
+                model_name=model,
+                enable_thinking=last["enable_thinking"],
+                tool_context=last["tool_context"],
+            )
+        else:
+            _spawn_reply(
+                chat_gpt,
+                last["username"],
+                room_name,
+                model_name=model,
+                enable_thinking=last["enable_thinking"],
+                tool_context=last["tool_context"],
+            )
+
+
+def stop_room(room_name):
+    """Stop any in-flight streaming replies in `room_name` and clear queued
+    pending replies. Only adds `room_name` to `stop_requests` when replies are
+    actually streaming, avoiding unbounded leaks for idle deleted rooms."""
+    _clear_pending_replies(room_name, keep_after_stop=False)
+    for msg_id, r in list(live_replies.items()):
+        if r.room_name == room_name:
+            cancellation_requests[msg_id] = True
+    if streaming_replies.get(room_name, 0) > 0:
+        stop_requests.add(room_name)
 
 
 def emit_streaming(room_name, to=None):
@@ -2336,7 +2668,8 @@ def _spawn_reply(reply, username, room_name, **kwargs):
             reply,
             username,
             room_name,
-            _reserved=key,
+            _already_reserved=True,
+            _inflight_key=key,
             **kwargs,
         )
     except Exception:
@@ -2347,15 +2680,20 @@ def _spawn_reply(reply, username, room_name, **kwargs):
     return greenlet
 
 
-def stoppable_reply(reply, username, room_name, _reserved=None, **kwargs):
+def stoppable_reply(
+    reply, username, room_name, _already_reserved=False, _inflight_key=None, **kwargs
+):
     """Run a model reply (chat_gpt, chat_claude) counted as streaming in
     its room, so Stop can end it; the count drops however the reply ends."""
-    if _reserved is None:
-        _reserve_reply(room_name)
+    if not _already_reserved:
+        _reserve_reply(room_name, _inflight_key)
     try:
         return reply(username, room_name, **kwargs)
     finally:
-        _release_reply(room_name, _reserved)
+        stopped = room_name in stop_requests
+        _release_reply(room_name, _inflight_key)
+        if _inflight_key is not None:
+            _drain_pending_after_reply(_inflight_key, stopped)
 
 
 @socketio.on("stop_replies")
@@ -2374,6 +2712,7 @@ def on_stop_replies(data):
     room = Room.query.filter_by(name=room_name).first()
     if room is None or room_access_denied(room, auth.get_current_user()):
         return
+    _clear_pending_replies(room_name, keep_after_stop=True)
     count = streaming_replies.get(room_name, 0)
     if count:
         stop_requests.add(room_name)
@@ -2426,6 +2765,9 @@ def handle_delete_message(data):
         return
     if message.superseded_by_id:
         return  # an earlier version is read only; our page never offers it
+    # If this message is currently streaming, signal its ReplyStream to stop.
+    if msg_id in live_replies:
+        cancellation_requests[msg_id] = True
     # The row stays, marked: every reader skips it (Message.visible) & a
     # Restore brings it back. Anyone may delete here, so a delete that
     # could not be undone was vandalism nobody could repair.
@@ -2626,7 +2968,7 @@ def handle_edit_and_resend(data):
         return
 
     picked_model = data.get("model")
-    if not isinstance(picked_model, str) or not picked_model:
+    if not isinstance(picked_model, str) or not picked_model.strip():
         picked_model = "None"
     models = models_that_answered(message) or [picked_model]
     limit_err = message_limit_error(room, content, models, is_aside=False)
@@ -3002,7 +3344,13 @@ def bare_model(model_name):
 
 
 def reply_history(
-    room_name, model_name, resume=None, bare=False, probe=True, fetch_external=True
+    room_name,
+    model_name,
+    resume=None,
+    bare=False,
+    probe=True,
+    fetch_external=True,
+    seen_ids=None,
 ):
     """(room_id, chat_history): the room's latest messages, oldest first, as
     model_name reads them. Returns (None, []) when the room no longer exists.
@@ -3025,6 +3373,8 @@ def reply_history(
             # The reply being resumed is not history: it is being written.
             visible = visible.filter(Message.id != resume["message_id"])
         last_messages = visible.order_by(Message.id.desc()).limit(limit).all()
+        if seen_ids is not None:
+            seen_ids.update(m.id for m in last_messages)
         # A model whose name says nothing is asked once whether it reads
         # images, & only when this room holds one (sees_images).
         if probe and not vision_enabled and newest_image_id(last_messages, room_id):
@@ -3312,10 +3662,15 @@ class ReplyStream:
     def _use_client(self, client):
         self.openai_client = client
 
+    def is_stopped(self):
+        """True when this room was stopped or this reply message was cancelled/deleted."""
+        return self.room_name in stop_requests or bool(
+            cancellation_requests.get(self.msg_id)
+        )
+
     def prepare(self, tool_context, resume):
         """The first ask's arguments, with the tools this reply may call."""
         model_name = self.model_name
-        room_name = self.room_name
         self.create_kwargs = {
             "model": model_name,
             "messages": self.chat_history,
@@ -3331,7 +3686,7 @@ class ReplyStream:
                 tool_context,
                 room_id=self.room_id,
                 model=model_name,
-                stopped=lambda: room_name in stop_requests,
+                stopped=self.is_stopped,
                 summarize=(
                     (
                         lambda previous, fresh, final=False: summarize_delegate(
@@ -3421,7 +3776,7 @@ class ReplyStream:
         stream_retries() times a reply. The new stream, or None when the
         reply ends here (saying why)."""
         self.finish_reason = None
-        if self.room_name in stop_requests or self.last_ask is None:
+        if self.is_stopped() or self.last_ask is None:
             return None
         self.stream_breaks += 1
         print(
@@ -3446,7 +3801,8 @@ class ReplyStream:
                 return self.open_ask(kwargs, skip_thinking, remember=False)
             except Exception as e:  # noqa: BLE001 — said below, like the break
                 error = e
-        self.notice = f"\n\n_The stream from {self.model_name} broke ({error})._"
+        safe_err = _safe_provider_error(error, f"{self.model_name} stream broke")
+        self.notice = f"\n\n_The stream from {self.model_name} broke ({safe_err})._"
         return None
 
     def fail(self, e):
@@ -3455,7 +3811,8 @@ class ReplyStream:
         live_replies.pop(msg_id, None)
         cancellation_requests.pop(msg_id, None)
         stored = False
-        message_content = f"{model_name} Error: {e}"
+        safe_err = _safe_provider_error(e, f"{model_name} fail")
+        message_content = f"{model_name} Error: {safe_err}"
         with app.app_context():
             new_message = (
                 db.session.query(Message).filter(Message.id == msg_id).one_or_none()
@@ -3530,8 +3887,7 @@ class ReplyStream:
             try:
                 for chunk in chunks:
                     # Check if there has been a cancellation request, stop if so.
-                    if cancellation_requests.get(msg_id) or room_name in stop_requests:
-                        cancellation_requests.pop(msg_id, None)
+                    if self.is_stopped():
                         # Hang up, so the model server stops generating too.
                         _close(chunks)
                         return None, False, False
@@ -3632,25 +3988,26 @@ class ReplyStream:
             self.tool_trail.append(event)
             # Evidence chained before the reply that may cite it (the
             # list of tools offered goes on the reply's own event)
-            digest = event.get("tool") != "offered" and chain.append(
-                self.room_id,
-                self.room_name,
-                "tool",
-                messageId=self.msg_id,
-                tool=event.get("tool"),
-                label=event.get("label"),
-                where=event.get("where"),
-                asker=self.username,
-                status=event.get("status"),
-                error=event.get("error"),
-                sources=[
-                    s.get("url")
-                    for s in event.get("sources") or []
-                    if isinstance(s, dict)
-                ],
-                resultSha256=event.get("result_sha256"),
-                **tools.loop.repair_marks(event),
-            )
+            with app.app_context():
+                digest = event.get("tool") != "offered" and chain.append(
+                    self.room_id,
+                    self.room_name,
+                    "tool",
+                    messageId=self.msg_id,
+                    tool=event.get("tool"),
+                    label=event.get("label"),
+                    where=event.get("where"),
+                    asker=self.username,
+                    status=event.get("status"),
+                    error=event.get("error"),
+                    sources=[
+                        s.get("url")
+                        for s in event.get("sources") or []
+                        if isinstance(s, dict)
+                    ],
+                    resultSha256=event.get("result_sha256"),
+                    **tools.loop.repair_marks(event),
+                )
             if digest:
                 self.tool_events.append(digest)
         # Saved as it goes, so a page opened (or refreshed) mid-reply shows
@@ -3710,8 +4067,9 @@ class ReplyStream:
             )
         except Exception as e:
             self.looped = None
+            safe_err = _safe_provider_error(e, f"{model_name} answer_past_budget")
             self.emit_content(
-                f"\n\n_{model_name} could not answer from its notes: {e}_"
+                f"\n\n_{model_name} could not answer from its notes: {safe_err}_"
             )
 
     def run_tool_rounds(self, resume):
@@ -3722,14 +4080,14 @@ class ReplyStream:
         # The conversation so far (with_tools), its tool rounds & where this
         # round's text began are kept on the reply, so a correction round
         # (correct_dead_links) carries on from them.
-        chat_history, room_name = self.chat_history, self.room_name
+        chat_history = self.chat_history
         if resume:
             self.rounds = max(0, int(resume.get("rounds") or 1) - 1)
             self.round_start = int(resume.get("round_start") or 0)
             self.with_tools = chat_history + list(resume.get("prior") or [])
         resume_round = resume
         while self.tool_calls is not None and self.tool_calls.calls and not self.looped:
-            if room_name in stop_requests:
+            if self.is_stopped():
                 break
             self.rounds += 1
             self.round_info.update(
@@ -3749,7 +4107,7 @@ class ReplyStream:
                 )
             resume_round = None
             self.clear_checkpoint()  # the round ended: nothing left to pick up
-            if room_name in stop_requests:  # Stop pressed while a tool ran
+            if self.is_stopped():  # Stop pressed or message deleted while a tool ran
                 break
             self.round_start = len(self.buffer)
             # What people sent while that round ran, read before its next ask.
@@ -3774,7 +4132,7 @@ class ReplyStream:
         file, an /attachments/ link no file of this chat has) gets one more
         ask, with its tools, naming them: it makes & shares them or says
         they are not there, in this same reply. Once per reply."""
-        if not self.tool_schemas or self.looped or self.room_name in stop_requests:
+        if not self.tool_schemas or self.looped or self.is_stopped():
             return
         if self.rounds >= tools.max_rounds():
             return
@@ -3813,7 +4171,7 @@ class ReplyStream:
         if (
             self.finish_reason != "tool_calls"
             or self.lost_call_asked
-            or self.room_name in stop_requests
+            or self.is_stopped()
             or self.looped
             or self.notice
         ):
@@ -3836,8 +4194,9 @@ class ReplyStream:
         try:
             self.chunks = self.open_ask(ask, not self.enable_thinking)
         except Exception as e:
+            safe_err = _safe_provider_error(e, f"{self.model_name} ask_after_tools")
             self.emit_content(
-                f"\n\n_{self.model_name} could not answer after its tools: {e}_"
+                f"\n\n_{self.model_name} could not answer after its tools: {safe_err}_"
             )
             return False
         self.looped, self.cut_at_limit, _ = self.consume(self.chunks, 0)
@@ -3887,11 +4246,7 @@ class ReplyStream:
                 f"[WARN] {model_name} looped in its {where} in {self.room_name}: "
                 f"{phrase!r}"
             )
-        if (
-            not self.notice
-            and self.room_name in stop_requests
-            and not self.buffer.strip()
-        ):
+        if not self.notice and self.is_stopped() and not self.buffer.strip():
             # Stop pressed while it was still thinking: without this, its
             # reply was a name over nothing, as if it had answered blank.
             self.notice = "\n\n_Stopped before it answered._"
@@ -4003,7 +4358,7 @@ class ReplyStream:
         # with the signal, so a page that missed a chunk (a dropped socket,
         # a tab asleep) never keeps a short reply marked complete.
         live_replies.pop(msg_id, None)
-        cancellation_requests.pop(msg_id, None)
+        was_cancelled = bool(cancellation_requests.pop(msg_id, None))
         if not stored:
             socketio.emit("delete_processing_message", msg_id, room=room_name)
             return
@@ -4030,7 +4385,7 @@ class ReplyStream:
         # A reply with no OpenAI client (chat_claude) has nobody to ask.
         asks = self.openai_client is not None and not self.bare
         if asks and followups_enabled() and buffer.strip() and not self.notice:
-            if room_name not in stop_requests:
+            if room_name not in stop_requests and not was_cancelled:
                 gevent.spawn(
                     suggest_followups,
                     self.openai_client,
@@ -4058,7 +4413,10 @@ def chat_gpt(
     asked_as = model_name
     openai_client, model_name = get_openai_client_and_model(model_name)
     is_bare = bare_model(model_name) or bool(tool_context and tool_context.bare)
-    room_id, chat_history = reply_history(room_name, model_name, resume, bare=is_bare)
+    seen_ids = set()
+    room_id, chat_history = reply_history(
+        room_name, model_name, resume, bare=is_bare, seen_ids=seen_ids
+    )
     if room_id is None:
         return None
     started = start_reply_message(model_name, room_id, resume)
@@ -4078,6 +4436,7 @@ def chat_gpt(
     reply.asked_as.add(asked_as)
     reply.prepare(tool_context, resume)
     live_replies[reply.msg_id] = reply
+    _drain_pending_to_reply(reply, seen_ids)
     finished = False
     try:
         finished = stream_reply(reply, resume)
@@ -4101,11 +4460,15 @@ def chat_claude(
     """Stream an AWS Bedrock Claude model's reply into the room
     (bedrock.py asks & yields its words). chat_gpt's own history, Message
     & ReplyStream carry it, so the room hears & keeps it as any reply;
-    it calls no tools, thinks nowhere we see & is never steered or
-    resumed (it is not in live_replies)."""
+    it calls no tools, thinks nowhere we see & is tracked in live_replies
+    with steerable=False so mid-stream joins see live content and concurrent
+    edits are refused."""
     if model_name and model_name not in SYSTEM_USERS:
         SYSTEM_USERS.append(model_name)
-    room_id, chat_history = reply_history(room_name, model_name, bare=True)
+    seen_ids = set()
+    room_id, chat_history = reply_history(
+        room_name, model_name, bare=True, seen_ids=seen_ids
+    )
     if room_id is None:
         return None
     started = start_reply_message(model_name, room_id)
@@ -4122,27 +4485,33 @@ def chat_claude(
         None,
         chat_history,
     )
+    reply.steerable = False
+    live_replies[reply.msg_id] = reply
+    _drain_pending_to_reply(reply, seen_ids)
 
     def stopped():
-        if cancellation_requests.get(reply.msg_id) or room_name in stop_requests:
-            cancellation_requests.pop(reply.msg_id, None)
-            return True
-        return False
+        return reply.is_stopped()
 
+    finished = False
     try:
-        for words in bedrock.stream(
-            model_name, chat_history, app.config.get("PROFILE_NAME"), stopped
-        ):
-            reply.emit_content(words)
-    except Exception as e:
-        reply.fail(f"AWS Bedrock: {e}")
-        # exit early to avoid clobbering the error message.
-        return None
+        try:
+            for words in bedrock.stream(
+                model_name, chat_history, app.config.get("PROFILE_NAME"), stopped
+            ):
+                reply.emit_content(words)
+        except Exception as e:
+            reply.fail(f"AWS Bedrock: {_safe_provider_error(e, 'chat_claude')}")
+            # exit early to avoid clobbering the error message.
+            return None
+        reply.finish()
+        finished = True
     finally:
+        if live_replies.get(reply.msg_id) is reply:
+            del live_replies[reply.msg_id]
         cancellation_requests.pop(reply.msg_id, None)
-    reply.finish()
-    # Beside us, never inside: see chat_gpt.
-    gevent.spawn(title_untitled_room, room_name)
+    if finished:
+        # Beside us, never inside: see chat_gpt.
+        gevent.spawn(title_untitled_room, room_name)
 
 
 def stream_reply(reply, resume):
@@ -4570,7 +4939,7 @@ def generate_image(room_name, message, username, model):
                 image = base64.b64decode(first.b64_json)
             revised_prompt = getattr(first, "revised_prompt", None) or ""
     except Exception as e:
-        error = e
+        error = _safe_provider_error(e, f"{model} generate_image")
 
     with app.app_context():
         room = Room.query.filter_by(name=room_name).first()
@@ -4688,7 +5057,10 @@ def backfill_blobs():
     (images moved, messages changed)."""
     moved = changed = 0
     with app.app_context():
-        found = Message.query.filter(Message.content.contains(";base64,")).all()
+        found = Message.query.filter(
+            Message.deleted_at.is_(None),
+            Message.content.contains(";base64,"),
+        ).all()
         for msg in found:
             room = db.session.get(Room, msg.room_id)
             had_chain = bool(room is not None and chain.events(chain.chain_of(room)))
@@ -4724,6 +5096,7 @@ def cancel_generation(room_name):
         room = Room.query.filter_by(name=room_name).first()
         if room is None:
             return
+    _clear_pending_replies(room_name, keep_after_stop=True)
     count = streaming_replies.get(room_name, 0)
     live_in_room = [
         msg_id for msg_id, r in list(live_replies.items()) if r.room_name == room_name

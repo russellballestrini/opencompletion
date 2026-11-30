@@ -16,6 +16,15 @@ monkey.patch_all() is called.
 """
 
 import asyncio.base_events as _base_events
+import asyncio.futures as _futures
+import concurrent.futures as _concurrent_futures
+
+
+def _wake(loop):
+    try:
+        loop._write_to_self()
+    except Exception:  # the loop closed while its job ran
+        pass
 
 
 def wake_executor_jobs():
@@ -25,16 +34,25 @@ def wake_executor_jobs():
         return
 
     def run_in_executor(self, executor, func, *args):
-        def job(*job_args):
-            try:
-                return func(*job_args)
-            finally:
-                try:
-                    self._write_to_self()
-                except Exception:  # the loop closed while its job ran
-                    pass
-
-        return original(self, executor, job, *args)
+        self._check_closed()
+        if self._debug:
+            self._check_callback(func, "run_in_executor")
+        if executor is None:
+            executor = self._default_executor
+            check_default = getattr(self, "_check_default_executor", None)
+            if check_default is not None:
+                check_default()
+            if executor is None:
+                executor = _concurrent_futures.ThreadPoolExecutor(
+                    thread_name_prefix="asyncio"
+                )
+                self._default_executor = executor
+        cfut = executor.submit(func, *args)
+        afut = _futures.wrap_future(cfut, loop=self)
+        # Register after wrap_future so _chain_future._call_set_state enqueues
+        # completion onto loop._ready before _write_to_self() wakes the selector.
+        cfut.add_done_callback(lambda _: _wake(self))
+        return afut
 
     run_in_executor.wakes_its_loop = True
     _base_events.BaseEventLoop.run_in_executor = run_in_executor

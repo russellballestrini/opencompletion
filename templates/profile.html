@@ -112,7 +112,7 @@
                 headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify({new_username: document.getElementById('new-username').value.trim()})
             });
-            const data = await response.json();
+            const data = await response.json().catch(() => ({}));
             if (response.ok) {
                 messageDiv.textContent = 'Display name updated. Reloading…';
                 messageDiv.className = 'alert alert-success';

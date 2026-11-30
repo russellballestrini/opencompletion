@@ -30,7 +30,7 @@ def text_of(content):
         return content
     if isinstance(content, list):
         return "\n".join(
-            part.get("text", "")
+            str(part["text"]) if part.get("text") is not None else ""
             for part in content
             if isinstance(part, dict) and part.get("type") == "text"
         )
@@ -66,8 +66,9 @@ def transcript(turns):
 def running_now(model, seconds, writing, trail):
     """What a running reply is doing this moment, in words."""
     lines = [f"{model} is still working on this reply ({int(seconds)}s so far)."]
-    if writing.strip():
-        lines.append(f"It has written this round so far:\n{writing.strip()[-4000:]}")
+    writing_text = (writing or "").strip()
+    if writing_text:
+        lines.append(f"It has written this round so far:\n{writing_text[-4000:]}")
     running = [entry for entry in trail or [] if entry.get("status") == "running"]
     for entry in running[-1:]:
         about = " ".join(

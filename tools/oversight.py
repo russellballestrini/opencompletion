@@ -10,6 +10,8 @@ that) its overseer (the chat's model, ToolContext.oversee) reads a digest
 & decides: continue, steer (a note the run reads at its next turn) or stop.
 """
 
+from collections import OrderedDict
+import hashlib
 import re
 
 from tools import policy
@@ -17,6 +19,7 @@ from tools import policy
 # A number with its unit (433, 1.4k, 2.5MB, 8s): measurements, not news.
 DIGITS = re.compile(r"\d+(?:[.,]\d+)*[a-zA-Z]{0,2}\b")
 DECISION = re.compile(r"^\W*(continue|steer|stop)\b\W*(.*)", re.I | re.S)
+MAX_SEEN = 10_000
 
 
 def activity_key(line):
@@ -35,7 +38,7 @@ class Watch:
         # first minutes are mostly setup (cloning, installing), too soon to
         # judge (fox, 2026-11-02).
         self.next_review = now + 2 * policy.delegate_review_s()
-        self.seen = set()
+        self.seen = OrderedDict()
         self.plan_done = None
         self.files = None
         self.session_id = None
@@ -63,8 +66,17 @@ class Watch:
             self.files = shape
         for line in str(text or "").splitlines():
             key = activity_key(line)
-            if key and key not in self.seen:
-                self.seen.add(key)
+            if not key:
+                continue
+            token = hashlib.blake2b(
+                key.encode("utf-8", errors="replace"), digest_size=16
+            ).digest()
+            if token in self.seen:
+                self.seen.move_to_end(token)
+            else:
+                self.seen[token] = None
+                if len(self.seen) > MAX_SEEN:
+                    self.seen.popitem(last=False)
                 moved = True
         if vitals.get("session_id"):
             self.session_id = str(vitals["session_id"])[:128]

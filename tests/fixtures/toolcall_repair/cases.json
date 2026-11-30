@@ -180,9 +180,7 @@
   "primary_key": null,
   "aliases": null,
   "args": {},
-  "repairs": [
-   "json_repair"
-  ]
+  "repairs": []
  },
  {
   "case": "already fine",

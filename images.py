@@ -6,17 +6,26 @@ Flask, database or socket; app.py's `generate_image` &
 import os
 import re
 
+_BASE64_IMG_RE = re.compile(
+    r'<img[^<>]*src="data:image/(jpeg|png|gif|webp);base64,([^"]+)"'
+)
+_EXTERNAL_IMG_RE = re.compile(r'<img[^<>]*src="(https?://[^"]+)"')
+
 
 def extract_base64_from_img_tag(content: str) -> tuple[str, str] | None:
     """Extract base64 data and media type from an HTML img tag.
 
     Returns (media_type, base64_data) or None if not found.
     """
-    import re
-
+    if (
+        not content
+        or not isinstance(content, str)
+        or "<img" not in content
+        or "src=" not in content
+    ):
+        return None
     # Match data:image/TYPE;base64,DATA patterns in img src
-    pattern = r'<img[^>]*src="data:image/(jpeg|png|gif|webp);base64,([^"]+)"'
-    match = re.search(pattern, content)
+    match = _BASE64_IMG_RE.search(content)
     if match:
         media_type = f"image/{match.group(1)}"
         base64_data = match.group(2)
@@ -29,11 +38,15 @@ def extract_external_image_url(content: str) -> str | None:
 
     Returns the URL or None if not found.
     """
-    import re
-
+    if (
+        not content
+        or not isinstance(content, str)
+        or "<img" not in content
+        or "src=" not in content
+    ):
+        return None
     # Match external URLs in img src (http/https)
-    pattern = r'<img[^>]*src="(https?://[^"]+)"'
-    match = re.search(pattern, content)
+    match = _EXTERNAL_IMG_RE.search(content)
     if match:
         return match.group(1)
     return None

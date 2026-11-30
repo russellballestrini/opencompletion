@@ -15,7 +15,7 @@ jobs:
         source venv/bin/activate
         pip install --require-hashes -r requirements-pip.lock
         pip install --require-hashes -r requirements-test.lock
-        source venv/bin/activate
+        python venv_prune.py requirements-pip.lock requirements-test.lock
         pytest tests/unit/ -v --tb=short --cov=. --cov-report=term-missing
     env:
       SQLALCHEMY_DATABASE_URI: 'sqlite:///:memory:'
@@ -34,7 +34,7 @@ jobs:
         source venv/bin/activate
         pip install --require-hashes -r requirements-pip.lock
         pip install --require-hashes -r requirements-test.lock
-        source venv/bin/activate
+        python venv_prune.py requirements-pip.lock requirements-test.lock
         pytest tests/functional/ -v --tb=short
     env:
       SQLALCHEMY_DATABASE_URI: 'sqlite:///:memory:'
@@ -53,7 +53,7 @@ jobs:
         source venv/bin/activate
         pip install --require-hashes -r requirements-pip.lock
         pip install --require-hashes -r requirements-test.lock
-        source venv/bin/activate
+        python venv_prune.py requirements-pip.lock requirements-test.lock
         pytest tests/integration/ -v --tb=short
     env:
       SQLALCHEMY_DATABASE_URI: 'sqlite:///:memory:'
@@ -72,9 +72,8 @@ jobs:
         source venv/bin/activate
         pip install --require-hashes -r requirements-pip.lock
         pip install --require-hashes -r requirements-test.lock
-        source venv/bin/activate
-        python activity_yaml_validator.py research/SPEC.yaml
-        python activity_yaml_validator.py research/activity*.yaml
+        python venv_prune.py requirements-pip.lock requirements-test.lock
+        python activity_yaml_validator.py research/*.yaml
     env:
       SQLALCHEMY_DATABASE_URI: 'sqlite:///:memory:'
       TESTING: '1'
@@ -92,7 +91,7 @@ jobs:
         source venv/bin/activate
         pip install --require-hashes -r requirements-pip.lock
         pip install --require-hashes -r requirements-lint.lock
-        source venv/bin/activate
+        python venv_prune.py requirements-pip.lock requirements-lint.lock
         flake8 . --count --select=E9,F63,F7,F82,F401,F811,F841 --show-source --statistics
     env:
       SQLALCHEMY_DATABASE_URI: 'sqlite:///:memory:'
@@ -116,7 +115,7 @@ jobs:
         source venv/bin/activate
         pip install --require-hashes -r requirements-pip.lock
         pip install --require-hashes -r requirements-lint.lock
-        source venv/bin/activate
+        python venv_prune.py requirements-pip.lock requirements-lint.lock
         black --check --diff .
         flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
     env:

@@ -1,7 +1,7 @@
 """Provenance chain & Merkle roots, VENDORED: never edit here.
 
-Lines below the marker are uncloseai-cli's provenance.py, lines 71-386 at
-commit b862bb1, verbatim (merkle-v1 & unfirehose-chain-v1, both from
+Lines below the marker are uncloseai-cli's provenance.py, lines 71-424 at
+commit ade03e2, verbatim (merkle-v1 & unfirehose-chain-v1, both from
 arborist's merkle.py; design: uncloseai-cli docs/LANE-PROVENANCE.md). The
 same rules run in unfirehose (TypeScript) & unfirehose-sdks (Go);
 tests/fixtures/provenance/*-kat.jsonl are their shared known answers.
@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Iterable
 
-# ── verbatim from uncloseai-cli provenance.py:71-386 (b862bb1) ──────
+# ── verbatim from uncloseai-cli provenance.py:71-424 (ade03e2) ──────
 
 LEAF_PREFIX = b"\x00"
 NODE_PREFIX = b"\x03"
@@ -44,9 +44,13 @@ def hash_leaf(content: bytes) -> bytes:
     return _sha256(LEAF_PREFIX, content)
 
 
+def _is_hash32(value) -> bool:
+    return isinstance(value, bytes) and len(value) == HASH_LEN
+
+
 def hash_combine(left: bytes, right: bytes) -> bytes:
     """Non-commutative interior combine with domain prefix 0x03."""
-    if len(left) != HASH_LEN or len(right) != HASH_LEN:
+    if not (_is_hash32(left) and _is_hash32(right)):
         raise ValueError("hash inputs must be 32 bytes")
     return _sha256(NODE_PREFIX, left, right)
 
@@ -88,6 +92,9 @@ class MerkleTree:
     def build(cls, leaves: Iterable[bytes]) -> MerkleTree:
         """Build from leaf HASHES (already domain-prefixed)."""
         leaves = list(leaves)
+        for leaf in leaves:
+            if not _is_hash32(leaf):
+                raise ValueError("leaf hashes must be 32 bytes")
         if not leaves:
             return cls(layers=[[]])
         layers: list[list[bytes]] = [list(leaves)]
@@ -123,10 +130,18 @@ class MerkleTree:
 
 
 def verify_proof(proof: MerkleProof) -> bool:
+    if not (_is_hash32(proof.leaf) and _is_hash32(proof.root)):
+        return False
+    idx = proof.leaf_index
+    if type(idx) is not int or idx < 0 or (idx >> len(proof.siblings)) != 0:
+        return False
     current = proof.leaf
     for node in proof.siblings:
+        if not _is_hash32(node.hash) or bool(node.is_left) != bool(idx & 1):
+            return False
         current = (hash_combine(node.hash, current) if node.is_left
                    else hash_combine(current, node.hash))
+        idx >>= 1
     return current == proof.root
 
 
@@ -183,7 +198,7 @@ def chain_line(entry: dict, prev: str | None, *, default=None) -> tuple[bytes, s
     """
     body = {k: v for k, v in entry.items() if k not in ("hash", "prevHash")}
     body["prevHash"] = prev
-    text = json.dumps(body, ensure_ascii=False, default=default)
+    text = json.dumps(body, ensure_ascii=False, allow_nan=False, default=default)
     preimage = text.encode("utf-8", errors="replace")
     digest = hashlib.sha256(preimage).hexdigest()
     return preimage[:-1] + _HASH_KEY + digest.encode() + b'"}', digest
@@ -228,7 +243,12 @@ def file_root(path: str) -> tuple[str, int]:
 
 def session_root(hashes_hex: Iterable[str]) -> str:
     """merkle-v1 root over line hashes (as 32-byte leaves), hex."""
-    leaves = [hash_leaf(bytes.fromhex(h)) for h in hashes_hex]
+    leaves = []
+    for h in hashes_hex:
+        raw = bytes.fromhex(h)
+        if len(raw) != HASH_LEN:
+            raise ValueError("session line hash must decode to 32 bytes")
+        leaves.append(hash_leaf(raw))
     return MerkleTree.build(leaves).root.hex()
 
 
@@ -244,6 +264,12 @@ CORRUPTED = "corrupted"     # a break anywhere, or the root disagreed
 def _is_closed_record(entry) -> bool:
     return (isinstance(entry, dict) and entry.get("type") == "session"
             and entry.get("status") == "closed")
+
+
+def _is_session_end_record(entry) -> bool:
+    return (isinstance(entry, dict) and entry.get("type") == "message"
+            and entry.get("role") == "system"
+            and entry.get("subtype") == "session_end")
 
 
 @dataclass
@@ -265,6 +291,7 @@ class ChainState:
     root_expected: str | None = None
     root_computed: str | None = None
     root_seq: int | None = None
+    closed_seq: int | None = None
     hash_version: str | None = None
 
     def _break(self, seq: int, reason: str):
@@ -272,6 +299,25 @@ class ChainState:
         if self.first_break is None:
             self.first_break = seq
             self.first_break_reason = reason
+
+    def _check_closed(self, seq: int, entry):
+        if self.closed_seq is not None:
+            if not (seq == self.closed_seq + 1 and _is_session_end_record(entry)):
+                self._break(seq, "post_close_entry")
+            return
+        if not _is_closed_record(entry):
+            return
+        self.closed_seq = seq
+        root = entry.get("sessionRoot")
+        if not isinstance(root, str) or not root:
+            self._break(seq, "missing_session_root")
+            return
+        self.root_expected = root
+        self.root_seq = seq
+        self.hash_version = entry.get("hashVersion")
+        self.root_computed = session_root(self.leaves)
+        if self.root_computed != self.root_expected:
+            self._break(seq, "root_mismatch")
 
     def feed(self, line: bytes):
         seq = self.entries
@@ -284,7 +330,7 @@ class ChainState:
         preimage, claimed = split
         try:
             entry = json.loads(preimage)
-        except ValueError:
+        except (ValueError, RecursionError):
             entry = None
         self.hashed += 1
         if line_hash(preimage) != claimed:
@@ -295,14 +341,7 @@ class ChainState:
             self._break(seq, "prev_mismatch")
         elif seq and self.hashed == 1:
             self._break(seq, "late_genesis")
-        if isinstance(entry, dict) and _is_closed_record(entry) \
-                and isinstance(entry.get("sessionRoot"), str):
-            self.root_expected = entry["sessionRoot"]
-            self.root_seq = seq
-            self.hash_version = entry.get("hashVersion")
-            self.root_computed = session_root(self.leaves)
-            if self.root_computed != self.root_expected:
-                self._break(seq, "root_mismatch")
+        self._check_closed(seq, entry)
         # Follow the claimed hash whatever the verdict, as arborist's
         # verify_audit_chain does: one bad row is one break, not N.
         self.last_hash = claimed
@@ -335,4 +374,3 @@ def verify_lines(lines: Iterable[bytes]) -> dict:
         if line.strip():
             state.feed(line)
     return state.report()
-

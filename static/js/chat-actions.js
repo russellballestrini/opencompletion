@@ -240,6 +240,24 @@ function openChatActions(button) {
         });
         menu.appendChild(item);
     });
+    menu.addEventListener('keydown', event => {
+        const items = [...menu.querySelectorAll('[role="menuitem"]')];
+        if (!items.length) return;
+        const index = items.indexOf(document.activeElement);
+        if (event.key === 'ArrowDown') {
+            event.preventDefault();
+            items[(index + 1) % items.length].focus();
+        } else if (event.key === 'ArrowUp') {
+            event.preventDefault();
+            items[(index <= 0 ? items.length : index) - 1].focus();
+        } else if (event.key === 'Home') {
+            event.preventDefault();
+            items[0].focus();
+        } else if (event.key === 'End') {
+            event.preventDefault();
+            items[items.length - 1].focus();
+        }
+    });
     document.body.appendChild(menu);
     // Below the button, kept inside our window (fixed: our sidebar scrolls).
     const box = button.getBoundingClientRect();
@@ -266,8 +284,12 @@ document.addEventListener('click', event => {
 });
 
 document.addEventListener('keydown', event => {
-    if (event.key === 'Escape') closeChatActions(true);
-});
+    if (event.key === 'Escape' && openMenu) {
+        event.preventDefault();
+        event.stopPropagation();
+        closeChatActions(true);
+    }
+}, true);
 window.addEventListener('resize', () => closeChatActions());
 document.addEventListener('scroll', () => closeChatActions(), true);
 

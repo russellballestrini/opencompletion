@@ -1,6 +1,12 @@
 # Never bake secrets or local state into an image
 vars.sh
+.env
+.env.*
 .flaskenv*
+*.db
+*.sqlite*
+*.pem
+*.key
 instance/
 venv/
 env/

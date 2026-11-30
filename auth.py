@@ -6,6 +6,7 @@ import re
 import secrets
 import smtplib
 import socket
+import time
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from functools import wraps
@@ -265,7 +266,21 @@ def create_otp_token(email):
 # memory (a restart only resets counts; burned codes stay burned in the
 # database), so no schema change is needed.
 MAX_OTP_FAILURES = 5
+MAX_OTP_FAILURE_ENTRIES = 10000
+OTP_FAILURE_TTL = 600  # matches OTPToken 10-minute lifetime
 _otp_failures = {}
+
+
+def _prune_otp_failures(now):
+    expired = [
+        k
+        for k, entry in _otp_failures.items()
+        if not isinstance(entry, tuple) or now - entry[1] >= OTP_FAILURE_TTL
+    ]
+    for k in expired:
+        _otp_failures.pop(k, None)
+    while len(_otp_failures) > MAX_OTP_FAILURE_ENTRIES:
+        _otp_failures.pop(next(iter(_otp_failures)), None)
 
 
 def verify_otp(email, otp_code):
@@ -281,8 +296,14 @@ def verify_otp(email, otp_code):
     ).first()
 
     if otp_token and otp_token.is_valid():
-        # Mark as used
-        otp_token.used = True
+        # Atomic compare-and-swap so two concurrent requests cannot redeem
+        # the same OTP code twice.
+        updated = OTPToken.query.filter_by(id=otp_token.id, used=False).update(
+            {"used": True}
+        )
+        if updated != 1:
+            db.session.rollback()
+            return None
         db.session.commit()
         _otp_failures.pop(email, None)
         return otp_token
@@ -297,14 +318,21 @@ def verify_otp(email, otp_code):
     if not live:
         _otp_failures.pop(email, None)
         return None
-    failures = _otp_failures.get(email, 0) + 1
+    now = time.monotonic()
+    _prune_otp_failures(now)
+    prev = _otp_failures.get(email)
+    prev_count = prev[0] if isinstance(prev, tuple) else (prev or 0)
+    failures = prev_count + 1
     if failures >= MAX_OTP_FAILURES:
         for token in live:
             token.used = True
         db.session.commit()
         _otp_failures.pop(email, None)
     else:
-        _otp_failures[email] = failures
+        _otp_failures.pop(email, None)
+        _otp_failures[email] = (failures, now)
+        if len(_otp_failures) > MAX_OTP_FAILURE_ENTRIES:
+            _otp_failures.pop(next(iter(_otp_failures)), None)
     return None
 
 

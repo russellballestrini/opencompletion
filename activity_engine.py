@@ -882,11 +882,23 @@ def _post_feedback(turn, bucket_name, transition, user_language, new_metadata):
 
     if "feedback_prompts" in step:
         # New multi-prompt system - pass full metadata, let each prompt filter
+        rendered_prompts = [
+            (
+                {
+                    **prompt,
+                    "tokens_for_ai": render_template(prompt["tokens_for_ai"], context),
+                }
+                if isinstance(prompt, dict)
+                and isinstance(prompt.get("tokens_for_ai"), str)
+                else prompt
+            )
+            for prompt in step["feedback_prompts"]
+        ]
         multi_feedback_messages = turn.io.feedback_prompts(
             transition,
             bucket_name,  # Use bucket_name instead of category
             question,
-            step["feedback_prompts"],
+            rendered_prompts,
             turn.user_response,
             user_language,
             turn.username,
@@ -936,9 +948,21 @@ def _post_feedback(turn, bucket_name, transition, user_language, new_metadata):
             if value == _LLMS_RESPONSE:
                 state.add_metadata(key, feedback)
 
+        for key, value in transition.get("metadata_tmp_add", {}).items():
+            if value == _LLMS_RESPONSE:
+                state.add_metadata(key, feedback)
+                if key not in turn.tmp_keys:
+                    turn.tmp_keys.append(key)
+
         for key, value in transition.get("metadata_append", {}).items():
             if value == _LLMS_RESPONSE:
                 _append_to_list(state, key, feedback)
+
+        for key, value in transition.get("metadata_tmp_append", {}).items():
+            if value == _LLMS_RESPONSE:
+                _append_to_list(state, key, feedback)
+                if key not in turn.tmp_keys:
+                    turn.tmp_keys.append(key)
 
 
 def _progressive_hint(turn):
@@ -990,12 +1014,23 @@ def _next_section_and_step(turn, resolved_target=None):
             turn.next_target, turn.state.dict_metadata
         )
     if resolved_navigation:
-        section_id, step_id = resolved_navigation.split(":", 1)
-        next_section = next(
-            s for s in turn.content["sections"] if s["section_id"] == section_id
-        )
-        next_step = next(s for s in next_section["steps"] if s["step_id"] == step_id)
-        return next_section, next_step
+        if isinstance(resolved_navigation, str) and ":" in resolved_navigation:
+            section_id, step_id = resolved_navigation.split(":", 1)
+            next_section = next(
+                (s for s in turn.content["sections"] if s["section_id"] == section_id),
+                None,
+            )
+            next_step = (
+                next(
+                    (s for s in next_section["steps"] if s["step_id"] == step_id),
+                    None,
+                )
+                if next_section is not None
+                else None
+            )
+            if next_section is not None and next_step is not None:
+                return next_section, next_step
+        raise ValueError(f"Invalid navigation target: {resolved_navigation!r}")
     # No navigation resolved, move to the next step or section
     return get_next_step(turn.content, turn.section["section_id"], turn.step["step_id"])
 

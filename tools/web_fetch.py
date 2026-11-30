@@ -133,14 +133,13 @@ async def _fetch(url):
     fetcher = GuardedFetcher(
         user_agent=USER_AGENT, fast_mode=True, allow_private_ips=True
     )
+    err_var = getattr(crawler, "_LAST_FETCH_ERROR_VAR", None)
+    token = err_var.set(None) if err_var is not None else None
     try:
         html, _links = await fetcher.fetch_webpage(url)
         if not html:
             failure = crawler.get_last_fetch_error()
-            if isinstance(failure, dict) and url in (
-                failure.get("uri"),
-                failure.get("requested_uri"),
-            ):
+            if isinstance(failure, dict):
                 failure = dict(failure)
             else:
                 failure = None
@@ -159,6 +158,8 @@ async def _fetch(url):
             "text": fetcher.extract_text_content(html),
         }, None
     finally:
+        if token is not None:
+            err_var.reset(token)
         await fetcher.aclose()
 
 
@@ -222,7 +223,10 @@ def fetch_page(url, max_chars=FETCH_CHARS):
         return {"url": url, "error": str(e) or e.__class__.__name__}
     if not page:
         failure = failure if isinstance(failure, dict) else {}
-        error = _refusal(failure, (urlsplit(url).hostname or "").lower())
+        host = (
+            urlsplit(failure.get("uri") or "").hostname or urlsplit(url).hostname or ""
+        ).lower()
+        error = _refusal(failure, host)
         return {
             "url": url,
             "error": error or failure.get("details") or "could not fetch that page",

@@ -17,20 +17,21 @@ def answer_from_notes(chat_history, notes):
     notes ride on that message, so roles keep alternating for templates
     that need it."""
     history = [dict(message) for message in chat_history]
-    ask = ANSWER_FROM_NOTES.format(notes=notes.strip())
-    if history and history[-1]["role"] == "user":
-        content = history[-1]["content"]
+    ask = ANSWER_FROM_NOTES.format(notes=(notes or "").strip())
+    if history and history[-1].get("role") == "user":
+        content = history[-1].get("content")
         if isinstance(content, list):  # a vision turn: add a text part
             history[-1]["content"] = content + [{"type": "text", "text": ask}]
         else:
-            history[-1]["content"] = f"{content}{ask}"
+            history[-1]["content"] = f"{content or ''}{ask}"
     else:
         history.append({"role": "user", "content": ask.strip()})
     return history
 
 
 ECHOED_TOOL_NOTE = re.compile(
-    r"\n*^\(tools in (?:this|your last) reply:[^\n]*\)[ \t]*$", re.M
+    r"(?:(?<!\n)\n+|^)\(tools in (?:this|your last) reply:[^\n]*\)[ \t]*(?=\n|$)",
+    re.M,
 )
 
 

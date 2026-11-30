@@ -10,10 +10,14 @@ loads it. Credentials & region come from our AWS environment or profile
 
 import json
 import os
+import threading
 
 # Only when nothing names a region: where this path always asked before.
 DEFAULT_REGION = "us-west-2"
 MAX_TOKENS = 4096
+
+_clients = {}
+_clients_lock = threading.Lock()
 
 
 def models():
@@ -37,7 +41,7 @@ def text_of(content):
         return content
     if isinstance(content, list):
         return "\n".join(
-            part.get("text", "")
+            str(part["text"]) if part.get("text") is not None else ""
             for part in content
             if isinstance(part, dict) and part.get("type") == "text"
         )
@@ -69,9 +73,20 @@ def client(profile=None):
     (AWS_DEFAULT_REGION, the profile's), else DEFAULT_REGION."""
     import boto3
 
+    env_region = os.environ.get("AWS_REGION")
+    env_default_region = os.environ.get("AWS_DEFAULT_REGION")
+    env_profile = os.environ.get("AWS_PROFILE") if not profile else None
+    cache_key = (profile, env_profile, env_region, env_default_region)
+    with _clients_lock:
+        cached = _clients.get(cache_key)
+        if cached is not None and cached[0] is boto3:
+            return cached[1]
     session = boto3.Session(profile_name=profile) if profile else boto3.Session()
-    region = os.environ.get("AWS_REGION") or session.region_name or DEFAULT_REGION
-    return session.client("bedrock-runtime", region_name=region)
+    region = env_region or session.region_name or DEFAULT_REGION
+    cli = session.client("bedrock-runtime", region_name=region)
+    with _clients_lock:
+        _clients[cache_key] = (boto3, cli)
+    return cli
 
 
 def request(model_name, chat_history):
@@ -98,15 +113,19 @@ def stream(model_name, chat_history, profile=None, stopped=lambda: False):
     body = client(profile).invoke_model_with_response_stream(
         **request(model_name, chat_history)
     )["body"]
-    for event in body:
-        if stopped():
-            getattr(body, "close", lambda: None)()
-            return
-        if "chunk" not in event:
-            continue
-        data = json.loads(event["chunk"]["bytes"].decode())
-        if data.get("type") != "content_block_delta":
-            continue
-        delta = data.get("delta") or {}
-        if delta.get("type") == "text_delta" and delta.get("text"):
-            yield delta["text"]
+    try:
+        for event in body:
+            if stopped():
+                return
+            if "chunk" not in event:
+                continue
+            data = json.loads(event["chunk"]["bytes"].decode())
+            if data.get("type") != "content_block_delta":
+                continue
+            delta = data.get("delta") or {}
+            if delta.get("type") == "text_delta" and delta.get("text"):
+                yield delta["text"]
+    finally:
+        close = getattr(body, "close", None)
+        if callable(close):
+            close()

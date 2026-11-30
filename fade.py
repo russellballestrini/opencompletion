@@ -42,10 +42,14 @@ def _calls_by_id(messages):
     for m in messages:
         for call in m.get("tool_calls") or []:
             function = call.get("function") or {}
-            try:
-                arguments = json.loads(function.get("arguments") or "{}")
-            except ValueError:
-                arguments = {}
+            raw_args = function.get("arguments")
+            if isinstance(raw_args, dict):
+                arguments = raw_args
+            else:
+                try:
+                    arguments = json.loads(raw_args or "{}")
+                except (ValueError, TypeError):
+                    arguments = {}
             about = next(
                 (
                     str(arguments[k]).splitlines()[0][:120]
@@ -99,7 +103,13 @@ def _drop_round(messages, i):
             for name in names:
                 counts[name] = counts.get(name, 0) + 1
             if words.strip():  # words said beside the calls stay, before
-                target["content"] = words + "\n\n" + str(target.get("content") or "")
+                existing = target.get("content")
+                if isinstance(existing, list):
+                    target["content"] = [{"type": "text", "text": words}] + list(
+                        existing
+                    )
+                else:
+                    target["content"] = words + "\n\n" + str(existing or "")
             break
         k += 1
     return j - i

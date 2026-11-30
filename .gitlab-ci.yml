@@ -52,8 +52,7 @@ validate_yaml:
   stage: test
   script:
     - source venv/bin/activate
-    - python activity_yaml_validator.py research/SPEC.yaml
-    - python activity_yaml_validator.py research/activity*.yaml
+    - python activity_yaml_validator.py research/*.yaml
 
 # Lint - syntax errors, undefined & unused names (blocking). Our Makefile's
 # `lint` target runs this same flake8 line; .flake8 holds its excludes.
@@ -83,5 +82,5 @@ lint_style:
   script:
     - source venv/bin/activate
     - black --check --diff --exclude=venv . || true
-    - flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics --exclude=venv
+    - flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
   allow_failure: true

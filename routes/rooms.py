@@ -17,6 +17,7 @@ from flask import (
     request,
     url_for,
 )
+from sqlalchemy.exc import IntegrityError
 
 import activity_gallery
 import auth
@@ -282,7 +283,11 @@ def create_room_api():
     auth.mark_new_room(new_room, user)
 
     db.session.add(new_room)
-    db.session.commit()
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({"error": "Room name already exists"}), 400
 
     # Broadcast new room to all users so it appears in sidebar
     new_room_data = {
@@ -357,7 +362,7 @@ def fork_conversation(source_room, up_to=None, rows=None, **origin):
 
     new_room = Room()
     new_room.name = new_name
-    new_room.title = f"Fork of {source_room.title or source_room.name}"
+    new_room.title = f"Fork of {source_room.title or source_room.name}"[:TITLE_MAX]
     new_room.is_private = make_private
     auth.mark_new_room(new_room, user)
     new_room.forked_from_id = source_room.id
@@ -609,10 +614,20 @@ def delete_room(room_id):
     if not auth.may_remove(room, user):
         return jsonify({"error": "Only room owner can delete rooms"}), 403
 
-    # Ask any in-flight streaming replies in this room to stop.
-    stop_requests = DEPS.get("stop_requests")
-    if stop_requests is not None:
-        stop_requests.add(room.name)
+    # Ask any in-flight streaming replies in this room to stop (without
+    # leaking idle room names into stop_requests).
+    stop_room = DEPS.get("stop_room")
+    if stop_room is not None:
+        stop_room(room.name)
+    else:
+        stop_requests = DEPS.get("stop_requests")
+        streaming = DEPS.get("streaming_replies")
+        if (
+            stop_requests is not None
+            and streaming is not None
+            and streaming.get(room.name, 0) > 0
+        ):
+            stop_requests.add(room.name)
 
     # Its chain outlives it (forensics): say who deleted it (an account, or
     # null for the guest browser that made it), & close it on a root, while

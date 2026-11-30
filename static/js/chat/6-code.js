@@ -219,9 +219,23 @@ async function executeCodeBlock(code, blockElement, playButton) {
             resultsContainer.appendChild(cancelButton);
         }
 
-        while (true) {
+        while (resultsContainer.isConnected && pollCount <= 180) {
             await sleep(delays[Math.min(pollCount, delays.length - 1)]);
             pollCount++;
+            if (!resultsContainer.isConnected) {
+                break;
+            }
+            if (pollCount > 180) {
+                if (cancelButton) {
+                    cancelButton.style.display = 'none';
+                }
+                const timeoutDiv = document.createElement('div');
+                timeoutDiv.style.color = 'var(--text-error)';
+                timeoutDiv.style.fontWeight = 'bold';
+                timeoutDiv.textContent = 'Execution timed out waiting for results.';
+                resultsContainer.appendChild(timeoutDiv);
+                break;
+            }
 
             const jobResponse = await fetch(`/api/code/jobs/${job_id}`);
             if (!jobResponse.ok) {
@@ -395,7 +409,7 @@ function displayExecutionResults(result, resultsContainer, language, code) {
     // Show exit code
     if (exitCode !== undefined && exitCode !== null) {
         const exitColor = exitCode === 0 ? 'var(--text-success)' : 'var(--text-error)';
-        outputHtml += `<div style="color: ${exitColor}; margin-bottom: 8px;">Exit Code: ${exitCode}</div>`;
+        outputHtml += `<div style="color: ${exitColor}; margin-bottom: 8px;">Exit Code: ${escapeHtml(String(exitCode))}</div>`;
     }
 
     // Show stdout
@@ -501,8 +515,7 @@ function displayExecutionResults(result, resultsContainer, language, code) {
     // Find the download binary button (it's in the button container next to the Run button)
     // resultsContainer is inside <pre>, button container is the next sibling of <pre>
     const preElement = resultsContainer.parentNode;
-    const buttonContainer = preElement.nextSibling;
-    const downloadButton = buttonContainer?.querySelector('.download-binary-button');
+    const downloadButton = preElement?.nextElementSibling?.querySelector('.download-binary-button');
 
     // Check for compiled binary artifact
     if (result.artifact && result.artifact.type === 'base64' && result.artifact.data) {
@@ -705,7 +718,11 @@ async function viewArtifact(artifact, artifactItem, isImage, isVideo) {
             // For text types, decode and display
             try {
                 const binaryString = atob(base64Data);
-                const text = decodeURIComponent(escape(binaryString));
+                const bytes = new Uint8Array(binaryString.length);
+                for (let i = 0; i < binaryString.length; i++) {
+                    bytes[i] = binaryString.charCodeAt(i);
+                }
+                const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
                 const pre = document.createElement('pre');
                 pre.style.margin = '0';
                 pre.style.whiteSpace = 'pre-wrap';
