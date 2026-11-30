@@ -315,6 +315,8 @@ const sandbox = {
     console,
     Object,
     Array,
+    Uint8Array,
+    crypto: globalThis.crypto || require('crypto').webcrypto,
     String,
     Number,
     Math,
