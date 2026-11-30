@@ -263,7 +263,7 @@ def test_ask_another_model_spawns_without_duplicate_user_message(test_app, monke
     monkeypatch.setattr(app_module, "_inflight_replies", {})
     monkeypatch.setattr(app_module, "streaming_replies", {})
 
-    room = _make_room("ask-room")
+    room = _make_room("ask-room", title="Ask Room")
     db.session.add(
         Message(username="ada", content="Explain quicksort", room_id=room.id)
     )
@@ -474,6 +474,7 @@ def test_reply_finish_updates_room_updated_at(test_app, monkeypatch):
     )
     reply.finish()
 
+    db.session.expire_all()
     refreshed = db.session.get(Room, room.id)
     assert refreshed.updated_at > 1000
 

@@ -744,10 +744,8 @@ socket.on("replies_streaming", (data) => {
     }
     joinedJustNow = false;
 });
-socket.on("room_stats", () => {
-    pruneStaleReconnectMessages();
-    scrollToPermalinkHash();
-});
+socket.on("room_stats", pruneStaleReconnectMessages);
+socket.on("room_stats", scrollToPermalinkHash);
 
 socket.on("delete_processing_message", (msg_id) => {
     // A reply has ended: its placeholder goes now unless its first chunk

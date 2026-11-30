@@ -209,7 +209,7 @@
         anyoneMayRetitle: {{ 'true' if current_room and not current_room.is_private and not current_room.owner_id else 'false' }},
         // This browser may archive or delete it (auth.may_remove)
         mayRemove: {{ 'true' if current_room and may_remove_room(current_room, user) else 'false' }},
-        instructions: {{ (current_room.instructions or '')|tojson if current_room else '""' }},
+        instructions: {{ ((current_room.instructions or '') if current_room else '')|tojson }},
         canEditBrief: {{ 'true' if _can_edit_brief else 'false' }},
         shareToken: {{ (current_room.share_token if current_room and may_remove_room(current_room, user) else none)|tojson }},
         baseGuidance: {{ (base_guidance or '')|tojson }}
