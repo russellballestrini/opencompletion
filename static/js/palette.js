@@ -146,20 +146,21 @@
                     id: 'action:compare-models',
                     group: 'Actions',
                     label: 'Compare models',
-                    subtitle: 'Ask multiple models side by side',
-                    keywords: 'multi model benchmark side by side',
+                    subtitle: 'Choose 1–3 models in the composer',
+                    keywords: 'choose switch model picker multi model benchmark side by side',
                     run: () => {
                         if (typeof h.openCompareModels === 'function') return h.openCompareModels();
+                        if (typeof window !== 'undefined' && typeof window.openModelChooser === 'function') {
+                            return window.openModelChooser();
+                        }
                         if (typeof window !== 'undefined' && typeof window.toggleComparePicker === 'function') {
                             return window.toggleComparePicker();
                         }
                         if (typeof window !== 'undefined' && typeof window.openCompareModels === 'function') {
                             return window.openCompareModels();
                         }
-                        const btn = document.getElementById('compare-btn') || document.getElementById('compare-models-btn') || document.querySelector('[data-compare-toggle]');
-                        if (btn && typeof btn.click === 'function') btn.click();
-                        const bar = document.querySelector('.compare-models-bar');
-                        if (bar) bar.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+                        const select = document.getElementById('model-select');
+                        if (select && typeof select.focus === 'function') select.focus();
                     },
                 }
             );

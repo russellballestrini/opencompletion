@@ -704,14 +704,17 @@ def test_permalink_label_and_compare_highlight_ux():
     messages_js = (static_js / "chat" / "5-messages.js").read_text(encoding="utf-8")
     shared_js = (static_js / "shared-room.js").read_text(encoding="utf-8")
     room_js = (static_js / "chat" / "3-room.js").read_text(encoding="utf-8")
+    chat_html = (TEMPLATES / "chat.html").read_text(encoding="utf-8")
     css = STYLESHEET.read_text(encoding="utf-8")
 
     # Permalink actions read "Link", not "#".
     assert 'linkButton.textContent = "Link"' in messages_js
     assert "permalink.textContent = 'Link'" in shared_js
 
-    # Selected compare pills use aria-pressed="true" and highlight via matching CSS.
+    # Model chooser & compare are consolidated into the composer model picker (no separate sidebar compare button).
+    assert 'id="compare-btn"' not in chat_html
     assert '.compare-model-pill[aria-pressed="true"]' in css
+    assert "function openModelChooser(" in room_js
     assert "function closeComparePicker(" in room_js
     assert "function stopCompareMode(" in room_js
     assert "compare-models-bar is-summary" in room_js
