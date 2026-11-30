@@ -221,6 +221,8 @@ def solo(variant, seed_key):
     while len(sunk) < len(SHIPS):
         remaining = [s for n, s in SHIPS.items() if n not in sunk]
         shot, source, error = choose(variant, shots, hits, sunk_cells, remaining, dice)
+        if shot is None:
+            break
         jev_turns += source == "jev"
         errors += bool(error)
         shots.append(shot)
@@ -242,6 +244,8 @@ def solo(variant, seed_key):
 
 
 def versus(va, vb, seed_key, first):
+    if va == vb:
+        raise ValueError(f"cannot play variant {va!r} against itself")
     rng = random.Random(seed_key)
     boards = {va: jh.place_ships(rng), vb: jh.place_ships(rng)}  # each side's own fleet
     sides = {}
@@ -299,6 +303,20 @@ def _count_jev(n):
         return _jev_calls["n"]
 
 
+def _reserve_jev(cap, n=1):
+    """Atomically reserve `n` jev calls against `cap`; True when within budget."""
+    with _jev_lock:
+        if _jev_calls["n"] + n > cap:
+            return False
+        _jev_calls["n"] += n
+        return True
+
+
+def _jev_used():
+    with _jev_lock:
+        return _jev_calls["n"]
+
+
 def solo_mode(mode, seed_key):
     row = arena.solo_clear(mode, seed_key, use_classifier=False)
     return dict(
@@ -315,8 +333,9 @@ def solo_mode(mode, seed_key):
 def versus_mode(variant, mode, seed_key, first, cap):
     """One playstyle `variant` against one existing `mode`. Returns None
     (skipped) when the jev call budget is spent before the game starts."""
-    if _jev_calls["n"] >= cap:
-        return None
+    with _jev_lock:
+        if _jev_calls["n"] >= cap:
+            return None
     rng = random.Random(seed_key)
     board_v, board_m = jh.place_ships(rng), jh.place_ships(rng)
     v = dict(
@@ -333,8 +352,14 @@ def versus_mode(variant, mode, seed_key, first, cap):
         for who in order:
             if who == "v":
                 remaining = [n2 for n, n2 in SHIPS.items() if n not in v["sunk"]]
+                active_variant = variant
+                reserved = False
+                if VARIANTS[variant]["weight"] > 0:
+                    reserved = _reserve_jev(cap, 1)
+                    if not reserved:
+                        active_variant = "grid"
                 shot, source, _ = choose(
-                    variant,
+                    active_variant,
                     v["shots"],
                     v["hits"],
                     v["sunk_cells"],
@@ -343,7 +368,8 @@ def versus_mode(variant, mode, seed_key, first, cap):
                 )
                 if source == "jev":
                     jev_turns += 1
-                    _count_jev(1)
+                elif reserved:
+                    _count_jev(-1)
                 v["shots"].append(shot)
                 if board_m[shot] != -1:
                     v["hits"].append(shot)
@@ -376,7 +402,8 @@ def run_cross(res, modes, games, top, cap, workers=4, chat_workers=2, progress=p
     `top` playstyles by solo mean, `games` per pair, under `cap` jev calls."""
     seed, boards = res["config"]["seed"], res["config"]["boards"]
     keys = [f"{seed}:board:{i}" for i in range(boards)]
-    _jev_calls["n"] = 0
+    with _jev_lock:
+        _jev_calls["n"] = 0
     solo_rows = []
     fast = [m for m in modes if m != "llm_reasoner"]
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -395,10 +422,10 @@ def run_cross(res, modes, games, top, cap, workers=4, chat_workers=2, progress=p
         xs = sorted(r["shots"] for r in solo_rows if r["variant"] == m)
         res["summary"][m] = dict(
             n=len(xs),
-            mean=round(sum(xs) / len(xs), 2),
-            median=xs[len(xs) // 2],
-            min=xs[0],
-            max=xs[-1],
+            mean=round(sum(xs) / len(xs), 2) if xs else None,
+            median=xs[len(xs) // 2] if xs else None,
+            min=xs[0] if xs else None,
+            max=xs[-1] if xs else None,
             kind="mode",
         )
     playstyles = [v for v in res["ranking"] if v != "grid"][:top]
@@ -419,7 +446,7 @@ def run_cross(res, modes, games, top, cap, workers=4, chat_workers=2, progress=p
                 rows.append(row)
                 progress(
                     f"[cross {row['a']:<9} v {row['b']:<13}] {row['winner']:<13} in "
-                    f"{row['shots'][row['winner']]:>3}  jev calls so far {_jev_calls['n']}"
+                    f"{row['shots'][row['winner']]:>3}  jev calls so far {_jev_used()}"
                 )
     res["cross"] = rows
     res["cross_config"] = dict(
@@ -427,7 +454,7 @@ def run_cross(res, modes, games, top, cap, workers=4, chat_workers=2, progress=p
         games=games,
         playstyles=playstyles,
         cap=cap,
-        jev_calls=_jev_calls["n"],
+        jev_calls=_jev_used(),
         skipped=len(jobs) - len(rows),
     )
     wins = {v: {m: 0 for m in modes} for v in playstyles}
@@ -480,6 +507,8 @@ def run(
     versus_top=4,
     progress=print,
 ):
+    if boards < 1:
+        raise ValueError("boards must be at least 1")
     variants = list(variants or VARIANTS)
     keys = [f"{seed}:board:{i}" for i in range(boards)]
     jobs = [(v, k) for v in variants for k in keys]
@@ -518,10 +547,13 @@ def run(
             jev_turns=sum(r["jev_turns"] for r in rows if r["variant"] == v),
         )
     ranking = sorted(variants, key=lambda v: summary[v]["mean"])
-    # Round robin among the best few (grid always included as the control).
-    top = ranking[:versus_top]
-    if "grid" not in top:
-        top = top[:-1] + ["grid"]
+    # Round robin among the best few (keep grid as control only when requested).
+    top = ranking[: max(0, versus_top)]
+    if versus_top > 0 and "grid" in variants and "grid" not in top:
+        if len(top) >= 2:
+            top = top[:-1] + ["grid"]
+        else:
+            top = top + ["grid"]
     vs_rows = []
     pairs = [(a, b) for i, a in enumerate(top) for b in top[i + 1 :]]
     vjobs = [
@@ -570,9 +602,12 @@ def report(res):
     for v in res["ranking"]:
         x = s[v]
         g = x["vs_grid"]
+        diff_str = (
+            f"{g['mean_diff']:>+6}" if g["mean_diff"] is not None else f"{'-':>6}"
+        )
         lines.append(
             f"{v:<10}{x['mean']:>7}{x['median']:>8}{x['min']:>5}{x['max']:>5}   "
-            f"{g['better']:>2}/{g['same']:>2}/{g['worse']:>2}  {g['mean_diff']:>+6}   {x['jev_turns']:>7}  {x['errors']:>5}"
+            f"{g['better']:>2}/{g['same']:>2}/{g['worse']:>2}  {diff_str}   {x['jev_turns']:>7}  {x['errors']:>5}"
         )
     top = res["versus_order"]
     lines += [
@@ -621,6 +656,9 @@ def main(argv=None):
     )
     ap.add_argument("--chat-workers", type=int, default=2)
     a = ap.parse_args(argv)
+    if a.boards < 1 and not a.load:
+        print("--boards must be at least 1", file=sys.stderr)
+        return 2
     if not classifier.available():
         print(
             "no classifier configured: every variant would be the grid", file=sys.stderr

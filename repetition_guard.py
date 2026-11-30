@@ -48,11 +48,12 @@ class RepetitionGuard:
     """Feed streamed text with add(); `looping` names the loop once seen."""
 
     def __init__(self, limit=None):
-        self.limit = repeat_limit() if limit is None else limit
+        self.limit = max(0, repeat_limit() if limit is None else int(limit))
         self.looping = None
         self._partial = ""
         self._lines = deque(maxlen=max(2 * self.limit, 1))
         self._tail = ""
+        self._tail_chars = max(_TAIL_CHARS, 3 * self.limit * _UNIT_MAX)
         self._since_tail_check = 0
 
     def add(self, text):
@@ -65,8 +66,10 @@ class RepetitionGuard:
             self._partial = ""
             for line in done:
                 self._line(line[:_LINE_CHARS].strip())
+                if self.looping:
+                    break
         self._partial = (self._partial + rest)[:_LINE_CHARS]
-        self._tail = (self._tail + text)[-_TAIL_CHARS:]
+        self._tail = (self._tail + text)[-self._tail_chars :]
         self._since_tail_check += len(text)
         if not self.looping and self._since_tail_check >= _TAIL_EVERY:
             self._since_tail_check = 0

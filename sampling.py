@@ -6,14 +6,20 @@ imports these names, & what needs a model's learned context
 stays there."""
 
 import json
+import math
 import os
+import re
+
+_O_SERIES_RE = re.compile(r"(?:^|/)(?:o1|o3|o4)(?:$|[-.])")
+_O3_SERIES_RE = re.compile(r"(?:^|/)o3(?:$|[-.])")
 
 
 def _env_float(name, default):
     try:
-        return float(os.environ[name])
+        value = float(os.environ[name])
     except (KeyError, ValueError):
         return default
+    return value if math.isfinite(value) else default
 
 
 # One request's thinking & answer together; a loop that a hang-up can't
@@ -48,8 +54,9 @@ def chat_sampling(model_name):
     which not every GPU host or proxy does, while a server always stops at
     max_tokens. OpenAI's o-series take temperature 1 only & no top_p (o3:
     neither)."""
-    if any(tag in model_name for tag in ("o1-", "o3", "o4-")):
-        return {} if "o3" in model_name else {"temperature": 1}
+    model_name = str(model_name or "")
+    if _O_SERIES_RE.search(model_name):
+        return {} if _O3_SERIES_RE.search(model_name) else {"temperature": 1}
     sampling = {
         "temperature": _env_float("OPENCOMPLETION_TEMPERATURE", 0.6),
         "top_p": _env_float("OPENCOMPLETION_TOP_P", 0.95),

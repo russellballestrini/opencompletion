@@ -20,7 +20,10 @@ socket.on("set_background", (data) => {
 // logged, never shown: nobody asked for it. A click on Refresh says so.
 function refreshActivityList(quiet) {
     fetch('/api/activities')
-        .then(response => response.json())
+        .then(response => {
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            return response.json();
+        })
         .then(data => {
             const activitySelect = document.getElementById('activity-select');
             // Keep the placeholder option at index 0
@@ -85,9 +88,7 @@ function clearActivityChoices() {
 
 function sendActivityAnswer(text) {
     clearActivityChoices();
-    const textarea = document.getElementById("message");
-    textarea.value = text;
-    sendMessage();
+    sendQuickMessage(text);
 }
 
 socket.on("activity_choices", (data) => {

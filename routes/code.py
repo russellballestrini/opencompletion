@@ -173,10 +173,11 @@ def code_exec_refused():
     """
     if auth.get_current_user():
         return None
-    if os.environ.get("OPENCOMPLETION_GUEST_CODE_EXEC", "").lower() not in (
+    if os.environ.get("OPENCOMPLETION_GUEST_CODE_EXEC", "").strip().lower() not in (
         "0",
         "off",
         "false",
+        "no",
     ):
         return None
     return jsonify({"error": "Sign in to run code"}), 401

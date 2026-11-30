@@ -11,6 +11,7 @@ without a tool (or OPENCOMPLETION_TOOL_ROUNDS runs out).
 
 import hashlib
 import json
+import os
 import re
 import time
 from dataclasses import replace
@@ -421,16 +422,17 @@ def run_round(
                 """A sentence or two on the newest log, within
                 SUMMARY_TIMEOUT_S, or the last one kept. final: the run
                 has ended; say what it achieved & how it ended."""
+                timer = None
                 try:
-                    with gevent.Timeout(SUMMARY_TIMEOUT_S):
+                    with gevent.Timeout(SUMMARY_TIMEOUT_S) as timer:
                         previous = last.get("summary", "")
                         said = (
                             context.summarize(previous, fresh, final=True)
                             if final
                             else context.summarize(previous, fresh)
                         )
-                except BaseException as e:  # noqa: BLE001 — optional; Timeout too
-                    if isinstance(e, (KeyboardInterrupt, SystemExit)):
+                except (Exception, gevent.Timeout) as e:  # noqa: BLE001 — optional
+                    if isinstance(e, gevent.Timeout) and e is not timer:
                         raise
                     print(f"[WARN] delegate summary skipped: {e or 'timed out'}")
                     said = None
@@ -622,12 +624,17 @@ def _arguments_of(entry):
     }.get(entry["tool"], {})
 
 
+_IMAGE_EXTENSIONS = frozenset(
+    {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".avif"}
+)
+
+
 def _result_of(entry):
     """What a past call came back with, as far as its trail kept it."""
     detail = entry.get("detail") or {}
     result = {
         k: detail[k]
-        for k in ("stdout", "stderr", "exit_code")
+        for k in ("stdout", "stderr", "answer", "exit_code")
         if detail.get(k) not in (None, "")
     }
     if entry.get("status") == "error":
@@ -636,7 +643,8 @@ def _result_of(entry):
     urls = [s.get("url") for s in entry.get("sources") or [] if isinstance(s, dict)]
     if entry["tool"] == "sandbox_share_file" and urls:
         name = str(entry.get("label") or "").rsplit("/", 1)[-1]
-        result["markdown"] = f"![{name}]({urls[0]})"
+        bang = "!" if os.path.splitext(name)[1].lower() in _IMAGE_EXTENSIONS else ""
+        result["markdown"] = f"{bang}[{name}]({urls[0]})"
     elif urls:
         result["sources"] = urls[:10]
     return result or {"ok": True}

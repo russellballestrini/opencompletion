@@ -18,7 +18,7 @@ FOLLOWUP_CHARS = 120
 
 
 def followups_enabled():
-    return os.environ.get("OPENCOMPLETION_FOLLOWUPS", "on").lower() not in (
+    return os.environ.get("OPENCOMPLETION_FOLLOWUPS", "on").strip().lower() not in (
         "0",
         "off",
         "false",

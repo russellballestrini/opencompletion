@@ -25,10 +25,12 @@ def functions(blocks):
 def report(sources, coverage_files=None):
     rows = []
     for source in sources:
+        if coverage_files is not None and source not in coverage_files:
+            raise ValueError(f"Missing coverage for {source}")
         data = (coverage_files or {}).get(source, {})
         executed = set(data.get("executed_lines", []))
         statements = executed | set(data.get("missing_lines", []))
-        for block in functions(cc_visit(Path(source).read_text())):
+        for block in functions(cc_visit(Path(source).read_text(encoding="utf-8"))):
             lines = set(range(block.lineno, block.endline + 1))
             # Nested functions have their own entries; don't double-count their bodies.
             for child in block.closures:
@@ -39,14 +41,20 @@ def report(sources, coverage_files=None):
                 file=source, name=block.fullname, line=block.lineno, cc=block.complexity
             )
             if coverage_files is not None:
-                if source not in coverage_files:
-                    raise ValueError(f"Missing coverage for {source}")
                 row.update(
                     coverage=round(100 * covered, 2),
                     crap=round(crap_score(block.complexity, covered), 2),
                 )
             rows.append(row)
     return sorted(rows, key=lambda row: row.get("crap", row["cc"]), reverse=True)
+
+
+def _output_paths(output):
+    """Derive (.json, .txt) paths without corrupting dotted stems like v1.2."""
+    raw = str(output)
+    if output.suffix in (".json", ".txt"):
+        raw = raw[: -len(output.suffix)]
+    return Path(f"{raw}.json"), Path(f"{raw}.txt")
 
 
 def main():
@@ -57,11 +65,14 @@ def main():
     args = parser.parse_args()
     coverage_files = None
     if args.coverage:
-        coverage_files = json.loads(Path(args.coverage).read_text())["files"]
+        coverage_files = json.loads(Path(args.coverage).read_text(encoding="utf-8"))[
+            "files"
+        ]
     rows = report(args.sources, coverage_files)
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.with_suffix(".json").write_text(json.dumps(rows, indent=2) + "\n")
+    json_path, txt_path = _output_paths(output)
+    json_path.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
     text = (
         "CC   Coverage%  CRAP       Function\n"
         + "\n".join(
@@ -71,7 +82,7 @@ def main():
         )
         + "\n"
     )
-    output.with_suffix(".txt").write_text(text)
+    txt_path.write_text(text, encoding="utf-8")
     print(text, end="")
 
 

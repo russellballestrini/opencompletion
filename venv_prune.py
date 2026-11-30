@@ -35,11 +35,13 @@ def locked(paths):
 
 
 def installed():
-    return {
-        canonical(dist.metadata["Name"])
-        for dist in metadata.distributions()
-        if dist.metadata["Name"]
-    }
+    names = set()
+    for dist in metadata.distributions():
+        meta = dist.metadata
+        name = meta.get("Name") if meta is not None else None
+        if name:
+            names.add(canonical(name))
+    return names
 
 
 def strays(locked_names, installed_names):
@@ -55,7 +57,9 @@ def main(paths):
     if not extra:
         return 0
     print("venv_prune: removing what no lock names:", " ".join(extra))
-    return subprocess.call([sys.executable, "-m", "pip", "uninstall", "-y", *extra])
+    return subprocess.call(
+        [sys.executable, "-m", "pip", "uninstall", "-y", "--", *extra]
+    )
 
 
 if __name__ == "__main__":

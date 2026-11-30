@@ -37,6 +37,21 @@ LANES = ("repaired", "unparsed", "errors")
 EXAMPLE_CHARS = 120
 
 
+def _coerce_repairs(value):
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple, set)):
+        return list(value)
+    return []
+
+
+def _error_key(row):
+    digest = row.get("result_sha256")
+    if digest:
+        return (row["room"], row["message"], "sha", digest)
+    return (row["room"], row["message"], "err", row.get("tool"), row.get("error"))
+
+
 def rows_of(message_id, room_id, model, trail_text):
     """(lane, row) for each call in one message's tool trail worth mining."""
     try:
@@ -59,7 +74,9 @@ def rows_of(message_id, room_id, model, trail_text):
         if event.get("repaired"):
             # raw is None for a call kept before repaired_from was
             yield "repaired", dict(
-                base, repairs=list(event["repaired"]), raw=event.get("repaired_from")
+                base,
+                repairs=_coerce_repairs(event["repaired"]),
+                raw=event.get("repaired_from"),
             )
         elif event.get("unparsed") is not None:
             yield "unparsed", dict(base, raw=str(event["unparsed"]))
@@ -100,7 +117,9 @@ def chain_rows(events, live_chains):
         if alive:
             continue  # its trail holds the repair, raw arguments too
         if body.get("repaired"):
-            yield "repaired", dict(base, repairs=list(body["repaired"]), raw=None)
+            yield "repaired", dict(
+                base, repairs=_coerce_repairs(body["repaired"]), raw=None
+            )
         elif body.get("unparsed"):
             yield "unparsed", dict(base, raw=None)
 
@@ -138,10 +157,21 @@ def _write_lane(path, rows):
     """Replace one lane file whole, owner-only: rows quote what models sent."""
     tmp = path + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        for row in rows:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-    os.replace(tmp, path)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = None
+            for row in rows:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def harvest(messages, events, live_chains, out_dir):
@@ -150,18 +180,20 @@ def harvest(messages, events, live_chains, out_dir):
     out_dir/repair/ & returns a summary for report()."""
     lanes = {lane: [] for lane in LANES}
     # a live room's errors its chain filed, counted: identical calls share
-    # a result digest, so one chain row answers for one trail row
+    # a result digest (or tool + error when digest is missing), so one chain
+    # row answers for one trail row
     chained = Counter()
     for lane, row in chain_rows(events, live_chains):
         if lane == "errors" and row["room_alive"]:
-            chained[(row["room"], row["message"], row["result_sha256"])] += 1
+            chained[_error_key(row)] += 1
         lanes[lane].append(row)
     for message_id, room_id, model, trail_text in messages:
         for lane, row in rows_of(message_id, room_id, model, trail_text):
-            key = (room_id, message_id, row["result_sha256"])
-            if lane == "errors" and row["result_sha256"] and chained[key] > 0:
-                chained[key] -= 1  # a call is one row: its chain filed it
-                continue
+            if lane == "errors":
+                key = _error_key(row)
+                if chained[key] > 0:
+                    chained[key] -= 1  # a call is one row: its chain filed it
+                    continue
             lanes[lane].append(dict(row, room_alive=True))
     out_existed = os.path.exists(out_dir)
     repair_dir = os.path.join(out_dir, "repair")

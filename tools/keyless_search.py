@@ -41,10 +41,11 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import re
 import threading
-import urllib.error
+import time
 import urllib.parse
-import urllib.request
 import uuid
 
 from tools import mcp_wire as _wire
@@ -63,6 +64,7 @@ FIRECRAWL_API_URL = 'https://api.firecrawl.dev'
 KEENABLE_API_URL = 'https://api.keenable.ai'
 
 DEFAULT_TIMEOUT = 30
+MAX_LIMIT = 50
 
 # Rate-limit correlation id for Parallel's free tier — random per process,
 # never persisted, derived from nothing.
@@ -72,16 +74,104 @@ _SESSION_ID = uuid.uuid4().hex
 class KeylessSearchError(RuntimeError):
     """A keyless search call failed (transport, throttle, or vendor error)."""
 
+    def __init__(self, message, http_status=None):
+        super().__init__(message)
+        self.http_status = http_status
+
 
 _RATE_LIMIT_MARKERS = ('rate limit', 'rate-limit', 'ratelimit',
-                       'too many requests', '429', 'quota exceeded',
+                       'too many requests', 'quota exceeded',
                        'slow down')
+_HTTP_429_RE = re.compile(r'\b429\b')
 
 
-def _is_rate_limitish(message):
-    """Heuristic: does an error message look like free-tier throttling?"""
-    lowered = (message or '').lower()
-    return any(marker in lowered for marker in _RATE_LIMIT_MARKERS)
+def _is_rate_limitish(exc_or_message):
+    """Heuristic: does an error look like free-tier throttling?"""
+    if getattr(exc_or_message, 'http_status', None) == 429:
+        return True
+    lowered = str(exc_or_message or '').lower()
+    return (any(marker in lowered for marker in _RATE_LIMIT_MARKERS)
+            or bool(_HTTP_429_RE.search(lowered)))
+
+
+def _should_failover(exc):
+    """Return True for throttles, transport outages, and non-400 HTTP errors."""
+    if _is_rate_limitish(exc):
+        return True
+    status = getattr(exc, 'http_status', None)
+    return status is None or status != 400
+
+
+def _clean_limit(limit, default=5):
+    """Validate and clamp *limit* into 1..MAX_LIMIT."""
+    if isinstance(limit, bool) or limit is None:
+        return default
+    try:
+        val = float(limit)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val):
+        return default
+    return min(max(1, int(val)), MAX_LIMIT)
+
+
+def _clean_timeout(timeout, default=DEFAULT_TIMEOUT):
+    """Validate *timeout* as a positive finite float."""
+    if isinstance(timeout, bool) or timeout is None:
+        return float(default)
+    try:
+        val = float(timeout)
+    except (TypeError, ValueError):
+        return float(default)
+    if not math.isfinite(val) or val <= 0:
+        return float(default)
+    return val
+
+
+def _safe_http_url(url):
+    """Return *url* stripped if it is an http(s) URL with a host, else ''."""
+    if not isinstance(url, str):
+        return ''
+    cleaned = url.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        return ''
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme.lower() in ('http', 'https') and parsed.netloc:
+        return cleaned
+    return ''
+
+
+def _loads_json_dict(text):
+    """Parse *text* as a JSON object; raise KeylessSearchError otherwise."""
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise KeylessSearchError(f'malformed vendor JSON: {exc}') from exc
+    if not isinstance(data, dict):
+        raise KeylessSearchError('malformed vendor JSON: expected object')
+    return data
+
+
+def _normalize_results(items, limit, desc_fn):
+    if not isinstance(items, list):
+        return []
+    results = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        url = _safe_http_url(item.get('url'))
+        if not url:
+            continue
+        title = item.get('title')
+        results.append({
+            'url': url,
+            'title': '' if title is None else str(title),
+            'description': desc_fn(item),
+            'position': len(results) + 1,
+        })
+        if len(results) >= limit:
+            break
+    return results
 
 
 # ── Transport ─────────────────────────────────────────────────────
@@ -93,14 +183,14 @@ def _http_json(url, payload=None, headers=None, timeout=DEFAULT_TIMEOUT):
     Raises KeylessSearchError on transport failures and non-2xx statuses,
     carrying the status code + body head so throttle detection can see
     a 429. The transport itself is mcp_wire.http_post_json — one urllib
-    primitive shared with the HAM client.
+    primitive.
     """
     try:
         _status, _headers, body = _wire.http_post_json(
             url, payload, headers=headers, timeout=timeout,
             user_agent=APP_NAME)
     except _wire.JsonRpcError as exc:
-        raise KeylessSearchError(str(exc)) from exc
+        raise KeylessSearchError(str(exc), http_status=exc.http_status) from exc
     return body
 
 
@@ -135,10 +225,22 @@ def _jsonrpc_call(url, tool, arguments, timeout=DEFAULT_TIMEOUT):
 # ── Vendors — each returns [{url, title, description, position}] ──
 
 
+def _parallel_desc(item):
+    excerpts = item.get('excerpts')
+    if isinstance(excerpts, list):
+        return ' '.join(str(x) for x in excerpts if x is not None)
+    return '' if excerpts is None else str(excerpts)
+
+
+def _str_or_empty(value):
+    return '' if value is None else str(value)
+
+
 def exa_search(query, limit=5, timeout=DEFAULT_TIMEOUT):
     """Exa keyless search. Reply is formatted text blocks split by ---."""
+    limit = _clean_limit(limit)
     text = _jsonrpc_call(EXA_MCP_URL, 'web_search_exa',
-                         {'query': query, 'numResults': max(1, int(limit))},
+                         {'query': query, 'numResults': limit},
                          timeout=timeout)
     results = []
     for block in text.split('\n---\n'):
@@ -160,86 +262,64 @@ def exa_search(query, limit=5, timeout=DEFAULT_TIMEOUT):
                 in_highlights = False
             elif in_highlights and stripped:
                 highlight_lines.append(stripped)
-        if url:
-            results.append({'url': url, 'title': title,
+        safe_url = _safe_http_url(url)
+        if safe_url:
+            results.append({'url': safe_url, 'title': title,
                             'description': ' '.join(highlight_lines),
                             'position': len(results) + 1})
-        if limit and len(results) >= limit:
+        if len(results) >= limit:
             break
     return results
 
 
 def parallel_search(query, limit=5, timeout=DEFAULT_TIMEOUT):
     """Parallel keyless search. Reply text payload is itself JSON."""
+    limit = _clean_limit(limit)
     text = _jsonrpc_call(PARALLEL_MCP_URL, 'web_search',
                          {'objective': query, 'search_queries': [query],
                           'session_id': _SESSION_ID},
                          timeout=timeout)
-    data = json.loads(text)
-    results = []
-    for i, result in enumerate(data.get('results') or []):
-        if limit and i >= limit:
-            break
-        excerpts = result.get('excerpts') or []
-        results.append({'url': result.get('url') or '',
-                        'title': result.get('title') or '',
-                        'description': ' '.join(excerpts),
-                        'position': i + 1})
-    return results
+    data = _loads_json_dict(text)
+    return _normalize_results(data.get('results'), limit, _parallel_desc)
 
 
 def tavily_search(query, limit=5, timeout=DEFAULT_TIMEOUT):
     """Tavily keyless search — normal API + X-Tavily-Access-Mode header."""
+    limit = _clean_limit(limit)
     body = _http_json(f'{TAVILY_API_URL}/search',
-                      {'query': query, 'max_results': max(1, int(limit))},
+                      {'query': query, 'max_results': limit},
                       headers={'X-Client-Name': APP_NAME,
                                'X-Tavily-Access-Mode': 'keyless'},
                       timeout=timeout)
-    data = json.loads(body)
-    results = []
-    for i, result in enumerate(data.get('results') or []):
-        results.append({'url': result.get('url') or '',
-                        'title': result.get('title') or '',
-                        'description': result.get('content') or '',
-                        'position': i + 1})
-    return results
+    data = _loads_json_dict(body)
+    return _normalize_results(
+        data.get('results'), limit, lambda r: _str_or_empty(r.get('content')))
 
 
 def firecrawl_search(query, limit=5, timeout=DEFAULT_TIMEOUT):
     """Firecrawl public cloud search — no auth header at all."""
+    limit = _clean_limit(limit)
     body = _http_json(f'{FIRECRAWL_API_URL}/v2/search',
-                      {'query': query, 'limit': max(1, int(limit))},
+                      {'query': query, 'limit': limit},
                       timeout=timeout)
-    data = json.loads(body)
-    web = (data.get('data') or {}).get('web') or []
-    results = []
-    for i, result in enumerate(web):
-        if limit and i >= limit:
-            break
-        results.append({'url': result.get('url') or '',
-                        'title': result.get('title') or '',
-                        'description': result.get('description') or '',
-                        'position': i + 1})
-    return results
+    data = _loads_json_dict(body)
+    envelope = data.get('data')
+    web = envelope.get('web') if isinstance(envelope, dict) else None
+    return _normalize_results(
+        web, limit, lambda r: _str_or_empty(r.get('description')))
 
 
 def keenable_search(query, limit=5, timeout=DEFAULT_TIMEOUT):
     """Keenable public search — requires the app-title header."""
+    limit = _clean_limit(limit)
     body = _http_json(f'{KEENABLE_API_URL}/v1/search/public',
-                      {'query': query, 'max_results': max(1, int(limit))},
+                      {'query': query, 'max_results': limit},
                       headers={'X-Keenable-Title': APP_NAME},
                       timeout=timeout)
-    data = json.loads(body)
-    results = []
-    for i, result in enumerate(data.get('results') or []):
-        if limit and i >= limit:
-            break
-        results.append({'url': result.get('url') or '',
-                        'title': result.get('title') or '',
-                        'description': result.get('snippet')
-                        or result.get('description') or '',
-                        'position': i + 1})
-    return results
+    data = _loads_json_dict(body)
+    return _normalize_results(
+        data.get('results'), limit,
+        lambda r: _str_or_empty(r.get('snippet') or r.get('description')))
 
 
 # ── Round-robin ring + rate-limit failover ────────────────────────
@@ -270,6 +350,27 @@ def _ring_order(vendor=None):
     return [RING[(start + i) % len(RING)] for i in range(len(RING))]
 
 
+def _vendor_timeout(clean_timeout, deadline, attempt):
+    if attempt == 0:
+        return clean_timeout
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    return min(clean_timeout, remaining)
+
+
+def _log_failover(name, order, index, throttled):
+    nxt = order[index + 1] if index + 1 < len(order) else None
+    if nxt:
+        logger.info('keyless %s %s; failing over to %s',
+                    name, 'throttled' if throttled else 'failed', nxt)
+
+
+def _exhausted_error(last_error, order, all_throttled):
+    label = 'throttled' if all_throttled else 'failed'
+    return f'{last_error} (all keyless vendors {label}: {", ".join(order)})'
+
+
 def search(query, limit=5, vendor=None, timeout=DEFAULT_TIMEOUT):
     """Keyless web search with ring failover.
 
@@ -278,32 +379,39 @@ def search(query, limit=5, vendor=None, timeout=DEFAULT_TIMEOUT):
     ``{'success': False, 'error': <str>}``. Never raises.
 
     ``vendor`` pins the walk's entry point (one of ``RING``); otherwise
-    the round-robin cursor picks it. Rate-limit-shaped failures advance
-    to the next ring vendor; any other failure stops the walk.
+    the round-robin cursor picks it. Throttles and vendor transport/HTTP
+    outages advance to the next ring vendor up to the overall deadline;
+    HTTP 400 (bad query) stops the walk.
     """
     if not query or not str(query).strip():
         return {'success': False, 'error': 'query required'}
+    clean_limit = _clean_limit(limit)
+    clean_timeout = _clean_timeout(timeout)
+    deadline = time.monotonic() + max(clean_timeout, float(DEFAULT_TIMEOUT))
     order = _ring_order(vendor)
     last_error = ''
+    all_throttled = True
     for i, name in enumerate(order):
+        vendor_timeout = _vendor_timeout(clean_timeout, deadline, i)
+        if vendor_timeout is None:
+            break
         try:
-            results = _SEARCHERS[name](str(query), limit=limit, timeout=timeout)
+            results = _SEARCHERS[name](
+                str(query), limit=clean_limit, timeout=vendor_timeout)
             return {'success': True, 'served_by': name, 'results': results}
-        except KeylessSearchError as exc:
+        except (KeylessSearchError, _wire.JsonRpcError, OSError) as exc:
             last_error = str(exc)
-            if not _is_rate_limitish(last_error):
+            throttled = _is_rate_limitish(exc)
+            all_throttled = all_throttled and throttled
+            if not _should_failover(exc):
                 return {'success': False, 'served_by': name,
                         'error': f'{name}: {last_error}'}
-            nxt = order[i + 1] if i + 1 < len(order) else None
-            if nxt:
-                logger.info('keyless %s throttled; failing over to %s',
-                            name, nxt)
+            _log_failover(name, order, i, throttled)
         except Exception as exc:  # noqa: BLE001 — vendor payload drift
             return {'success': False, 'served_by': name,
                     'error': f'{name}: unexpected payload: {exc}'}
     return {'success': False,
-            'error': (f'{last_error} (all keyless vendors throttled: '
-                      f'{", ".join(order)})')}
+            'error': _exhausted_error(last_error, order, all_throttled)}
 
 
 if __name__ == '__main__':

@@ -44,6 +44,7 @@ passed in, so an arena run reproduces from a seed.
 import os
 import random
 import re
+import threading
 import time
 
 import jev_hunter
@@ -107,7 +108,8 @@ def remaining_sizes(st):
 
 
 def random_shot(st, rng=random):
-    return rng.choice(_free(st))
+    free = _free(st)
+    return rng.choice(free) if free else None
 
 
 # ── hunter: parity hunt, line-aware target ─────────────────────────
@@ -164,6 +166,8 @@ def hunter_shot(st, rng=random):
     sizes = remaining_sizes(st)
     parity = min(sizes) if sizes else 2
     free = _free(st)
+    if not free:
+        return None
     hunt = [c for c in free if (c // SIZE + c % SIZE) % parity == 0]
     return rng.choice(hunt or free)
 
@@ -256,6 +260,7 @@ def chat_backends(env=None):
 
 _chat_cooling = {}
 _chat_models = {}
+_chat_lock = threading.Lock()
 CHAT_COOLDOWN_S = 60.0
 
 
@@ -266,17 +271,23 @@ def _model_for(endpoint, name_env, headers, timeout):
     explicit = os.environ.get(name_env)
     if explicit:
         return explicit
-    if endpoint not in _chat_models:
-        import requests
+    with _chat_lock:
+        cached = _chat_models.get(endpoint)
+    if cached is not None:
+        return cached
+    import requests
 
-        try:
-            rows = requests.get(f"{endpoint}/models", headers=headers, timeout=timeout)
-            rows.raise_for_status()
-            ids = [m.get("id") for m in rows.json().get("data", []) if m.get("id")]
-            _chat_models[endpoint] = ids[0] if ids else LLM_DEFAULT_MODEL
-        except Exception:  # noqa: BLE001
-            _chat_models[endpoint] = LLM_DEFAULT_MODEL
-    return _chat_models[endpoint]
+    try:
+        rows = requests.get(f"{endpoint}/models", headers=headers, timeout=timeout)
+        rows.raise_for_status()
+        ids = [m.get("id") for m in rows.json().get("data", []) if m.get("id")]
+        if ids:
+            with _chat_lock:
+                _chat_models[endpoint] = ids[0]
+            return ids[0]
+        return LLM_DEFAULT_MODEL
+    except Exception:  # noqa: BLE001
+        return LLM_DEFAULT_MODEL
 
 
 def default_chat(prompt, timeout=LLM_TIMEOUT_S):
@@ -289,7 +300,9 @@ def default_chat(prompt, timeout=LLM_TIMEOUT_S):
 
     last = None
     for endpoint, key_env, name_env in chat_backends():
-        if _chat_cooling.get(endpoint, 0.0) > time.monotonic():
+        with _chat_lock:
+            cooling_until = _chat_cooling.get(endpoint, 0.0)
+        if cooling_until > time.monotonic():
             continue
         headers = {
             "Authorization": f"Bearer {os.environ.get(key_env, '')}",
@@ -309,9 +322,11 @@ def default_chat(prompt, timeout=LLM_TIMEOUT_S):
                 timeout=timeout,
             )
             resp.raise_for_status()
-            return resp.json()["choices"][0]["message"]["content"].strip()
+            msg = resp.json()["choices"][0]["message"]
+            return (msg.get("content") or "").strip()
         except Exception as exc:  # noqa: BLE001
-            _chat_cooling[endpoint] = time.monotonic() + CHAT_COOLDOWN_S
+            with _chat_lock:
+                _chat_cooling[endpoint] = time.monotonic() + CHAT_COOLDOWN_S
             last = exc
     raise last or RuntimeError("no MODEL_ENDPOINT_n configured")
 
@@ -525,12 +540,15 @@ def place_remaining(board, rng=random):
     """Random legal placements for every ship not yet on `board`."""
     for name in unplaced(board):
         size = SHIPS[name]
-        while True:
-            cells = rng.choice(jev_hunter.placements(size))
-            if all(board[c] == -1 for c in cells):
-                for c in cells:
-                    board[c] = name
-                break
+        legal = [
+            cells
+            for cells in jev_hunter.placements(size)
+            if all(board[c] == -1 for c in cells)
+        ]
+        if not legal:
+            raise ValueError(f"no legal placement remaining for {name} (size {size})")
+        for c in rng.choice(legal):
+            board[c] = name
     return board
 
 
@@ -553,22 +571,36 @@ def render_fleet(board, title="Your Ships"):
         "Destroyer": "pink",
     }
     fig, ax = plt.subplots(figsize=(6, 6))
-    ax.set_xlim(0, SIZE)
-    ax.set_ylim(0, SIZE)
-    ax.set_xticks([])
-    ax.set_yticks([])
-    ax.grid(True)
-    ax.set_title(title, fontsize=12)
-    for i, ship in enumerate(board):
-        x, y = i % SIZE, SIZE - 1 - i // SIZE
-        if ship != -1:
-            ax.add_patch(plt.Rectangle((x, y), 1, 1, color=colors[ship], alpha=0.5))
-        ax.text(
-            x + 0.5, y + 0.5, str(i), fontsize=8, ha="center", va="center", color="gray"
-        )
-    handles = [plt.Rectangle((0, 0), 1, 1, color=c, alpha=0.5) for c in colors.values()]
-    ax.legend(handles, colors.keys(), loc="upper right", fontsize=8)
-    buf = io.BytesIO()
-    plt.savefig(buf, format="png", bbox_inches="tight", pad_inches=0.1)
-    plt.close(fig)
-    return base64.b64encode(buf.getvalue()).decode("utf-8")
+    try:
+        ax.set_xlim(0, SIZE)
+        ax.set_ylim(0, SIZE)
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.grid(True)
+        ax.set_title(title, fontsize=12)
+        for i, ship in enumerate(board):
+            x, y = i % SIZE, SIZE - 1 - i // SIZE
+            if ship != -1:
+                ax.add_patch(
+                    plt.Rectangle(
+                        (x, y), 1, 1, color=colors.get(ship, "gray"), alpha=0.5
+                    )
+                )
+            ax.text(
+                x + 0.5,
+                y + 0.5,
+                str(i),
+                fontsize=8,
+                ha="center",
+                va="center",
+                color="gray",
+            )
+        handles = [
+            plt.Rectangle((0, 0), 1, 1, color=c, alpha=0.5) for c in colors.values()
+        ]
+        ax.legend(handles, colors.keys(), loc="upper right", fontsize=8)
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", bbox_inches="tight", pad_inches=0.1)
+        return base64.b64encode(buf.getvalue()).decode("utf-8")
+    finally:
+        plt.close(fig)

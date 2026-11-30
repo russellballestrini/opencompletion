@@ -60,16 +60,39 @@
     updateHighlightTheme(currentTheme());
     document.addEventListener('themechange', event => updateHighlightTheme(event.detail.theme));
 
+    let authModalReturnFocus = null;
     function showAuthModal() {
+        authModalReturnFocus = document.activeElement;
         closeDrawer();
         document.getElementById('auth-modal').hidden = false;
         showAuthStep('email');
     }
 
     function closeAuthModal() {
-        document.getElementById('auth-modal').hidden = true;
+        const modal = document.getElementById('auth-modal');
+        const wasOpen = !modal.hidden;
+        modal.hidden = true;
         clearAuthErrors();
+        if (wasOpen && authModalReturnFocus && authModalReturnFocus.isConnected && typeof authModalReturnFocus.focus === 'function') {
+            authModalReturnFocus.focus();
+        }
+        authModalReturnFocus = null;
     }
+
+    // Dismiss auth modal on backdrop click (ignoring drags that started inside the card)
+    (function () {
+        const modal = document.getElementById('auth-modal');
+        if (!modal) return;
+        let backdropDown = true;
+        const markDown = event => { backdropDown = event.target === modal; };
+        modal.addEventListener('pointerdown', markDown);
+        modal.addEventListener('mousedown', markDown);
+        modal.addEventListener('click', event => {
+            const ok = backdropDown;
+            backdropDown = true;
+            if (event.target === modal && ok) closeAuthModal();
+        });
+    })();
 
     // Room management
     async function roomRequest(url, method, body) {
@@ -78,7 +101,7 @@
             headers: {'Content-Type': 'application/json'},
             body: body === undefined ? undefined : JSON.stringify(body)
         });
-        return [response, await response.json()];
+        return [response, await response.json().catch(() => ({}))];
     }
 
     function openChat(name) {

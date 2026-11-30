@@ -55,6 +55,16 @@ function isExternalImageUrl(src) {
     }
 }
 
+const MAX_IMAGE_BASE64_CACHE = 25;
+function cacheImageBase64(key, value) {
+    if (imageBase64Cache.has(key)) imageBase64Cache.delete(key);
+    imageBase64Cache.set(key, value);
+    while (imageBase64Cache.size > MAX_IMAGE_BASE64_CACHE) {
+        const oldestKey = imageBase64Cache.keys().next().value;
+        imageBase64Cache.delete(oldestKey);
+    }
+}
+
 // Fetch image (directly if same-origin, via CORS proxy if cross-origin) and convert to base64
 async function fetchImageAsBase64(imageUrl) {
     const cacheKey = hashString(imageUrl);
@@ -90,7 +100,7 @@ async function fetchImageAsBase64(imageUrl) {
             const reader = new FileReader();
             reader.onloadend = () => {
                 const base64 = reader.result;
-                imageBase64Cache.set(cacheKey, base64);
+                cacheImageBase64(cacheKey, base64);
                 resolve(base64);
             };
             reader.onerror = () => resolve(null);
@@ -176,6 +186,7 @@ function setupImageHoverDescriptions() {
         if (description) {
             img.title = description;
             img.alt = description;
+            img.dataset.visionDone = 'true';
         } else if (hadTitle) {
             img.setAttribute('title', previousTitle);
         } else {
@@ -184,7 +195,6 @@ function setupImageHoverDescriptions() {
 
         img.style.cursor = '';
         delete img.dataset.visionProcessing;
-        img.dataset.visionDone = 'true';
     };
     messagesContainer.addEventListener('mouseover', describeImage);
     messagesContainer.addEventListener('click', describeImage);

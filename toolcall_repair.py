@@ -55,13 +55,38 @@ def set_recorder(fn):
 
 def _record(switch, action, **ctx):
     noted = _noted.get()
-    if noted is not None:
+    if noted is not None and action != "refused":
         noted.append(switch)
     if _recorder is not None:
         _recorder(switch, action, **ctx)
 
 
 _NESTED_ARGUMENT_KEYS = ('arguments', 'args', 'input', 'parameters', 'params')
+
+
+def _loads(text):
+    """json.loads, with a document nested past the interpreter's recursion
+    limit reported as what it is here: unparseable, the JSONDecodeError
+    every caller already handles. The scanner raises RecursionError for
+    it, which no `except ValueError` covers, so one
+    argument string of 100,000 `[` came out of repair_arguments (and
+    purify_tool_args above it) as an uncaught exception instead of `{}`.
+    Found porting this module to C (src/toolcall_repair.c, 2026-11-10),
+    where a parser has to state its depth limit."""
+    try:
+        return json.loads(text)
+    except RecursionError:
+        raise json.JSONDecodeError(
+            'nested past the recursion limit', text, 0) from None
+    except json.JSONDecodeError:
+        raise
+    except ValueError:
+        # An integer past the interpreter's digit limit (4300) is a plain
+        # ValueError, which the callers that catch JSONDecodeError alone
+        # (parse_tool_call) let through: a sampler stuck on one digit took
+        # the whole parse down. Unparseable, like the case above.
+        raise json.JSONDecodeError(
+            'integer past the digit limit', text, 0) from None
 
 
 def _loads_envelope_inner(text):
@@ -75,7 +100,7 @@ def _loads_envelope_inner(text):
     landed. Anything else after the object is left unparsed."""
     for candidate in (text, _double_invalid_escapes(text)):
         try:
-            return json.loads(candidate)
+            return _loads(candidate)
         except (ValueError, json.JSONDecodeError):
             pass
     s = _double_invalid_escapes(text.strip())
@@ -83,7 +108,7 @@ def _loads_envelope_inner(text):
         return None
     try:
         obj, end = json.JSONDecoder().raw_decode(s)
-    except (ValueError, json.JSONDecodeError):
+    except (ValueError, json.JSONDecodeError, RecursionError):
         return _single_field_object(text)
     if _LEAK_CLOSE_TAG_RE.sub('', s[end:]).strip(' \t\r\n}]"'):
         return None
@@ -92,6 +117,7 @@ def _loads_envelope_inner(text):
 
 _SINGLE_FIELD_RE = re.compile(
     r'^\s*\{\s*"(\w+)"\s*:\s*"(.*)"\s*\}+\s*(?:</+[\w:-]*>?\s*)*$', re.S)
+_MULTI_FIELD_BOUNDARY_RE = re.compile(r'(?:^|[^\\])(?:\\\\)*",\s*"\w+"\s*:')
 
 
 def _single_field_object(text):
@@ -101,7 +127,7 @@ def _single_field_object(text):
     first `":"` to the last `"}` -- so it is taken whole; escaped quotes
     in it are unescaped. Several fields with raw quotes stay unparsed."""
     m = _SINGLE_FIELD_RE.match(text)
-    if not m or '", "' in m.group(2) and re.search(r'",\s*"\w+"\s*:', m.group(2)):
+    if not m or _MULTI_FIELD_BOUNDARY_RE.search(m.group(2)):
         return None
     return {m.group(1): m.group(2).replace('\\"', '"')}
 
@@ -115,7 +141,8 @@ _LEAK_CLOSE_TAG_RE = re.compile(r'</+[\w:-]*>?|\]<\][\w:-]*\[?')
 # A trailing run of those tags, with the quote/brace debris around them.
 # Anchored on a TAG: a value that merely ends in `"` or `}` is content.
 _LEAK_TAIL_RE = re.compile(
-    r'(?:[\s"}\]\[<>]*(?:</+[\w:-]*>?|\]<\][\w:-]*\[?))+[\s"}\]\[<>]*$')
+    r'(?<![\s"}\]\[<>])[\s"}\]\[<>]*(?:</+[\w:-]*|\]<\][\w:-]*)'
+    r'(?:</+[\w:-]*|\]<\][\w:-]+|[\s"}\]\[<>])*$')
 
 
 # `command": "cd x && ...` -- a field spelled into a KEY.
@@ -247,7 +274,7 @@ def _closed_object(text):
     trimmed = re.sub(r'(?<=[}"])\w+\s*$', '', text.rstrip())
     closed = _close_unterminated_object(trimmed)
     try:
-        obj = json.loads(closed) if closed else None
+        obj = _loads(closed) if closed else None
     except ValueError:
         return None
     return obj if isinstance(obj, dict) else None
@@ -387,7 +414,7 @@ def _native_call_args(raw_args, leak_args=None):
     if isinstance(raw_args, str):
         text = raw_args.strip()
         try:
-            raw_args = json.loads(text) if text else {}
+            raw_args = _loads(text) if text else {}
         except (ValueError, json.JSONDecodeError):
             return raw_args
     if leak_args is not None and not raw_args:
@@ -553,20 +580,16 @@ def _repair_json(s):
             + m.group(3)
     s = _sanitize_surrogates(s)
     s = _escape_invalid_chars_in_json_strings(s)
-    # Remove backslash before characters that aren't valid JSON escapes
-    # Valid: \\ \" \/ \b \f \n \r \t \uXXXX
+    # Remove backslash before characters that aren't valid JSON escapes.
+    # Valid: \\ \" \/ \b \f \n \r \t \uXXXX. Advance past valid pairs (such
+    # as \\) so a valid escaped backslash is never paired with the next char.
     valid_escapes = {'"', '\\', '/', 'b', 'f', 'n', 'r', 't', 'u'}
-    out = []
-    i = 0
-    while i < len(s):
-        c = s[i]
-        if c == '\\' and i + 1 < len(s) and s[i + 1] not in valid_escapes:
-            # Drop the backslash, keep the next char
-            i += 1
-        else:
-            out.append(c)
-            i += 1
-    s = ''.join(out)
+    s = re.sub(
+        r'\\(.)',
+        lambda m: m.group(0) if m.group(1) in valid_escapes else m.group(1),
+        s,
+        flags=re.S,
+    )
     # Remove trailing commas before } or ]
     s = re.sub(r',\s*([}\]])', r'\1', s)
     return s
@@ -815,12 +838,15 @@ def _call_args_from_obj(obj):
     return rest or {}
 
 
+_UNESCAPE_BODY_MAP = {'\\': '\\', 'n': '\n', 't': '\t', '"': '"'}
+_UNESCAPE_BODY_RE = re.compile(r'\\([\\nt"])')
+
+
 def _unescape_json_body(raw):
     """Undo the JSON escapes that survived in a salvaged string value.
-    Backslash first (via a placeholder) so `\\n` in the file body is not
-    re-expanded into a newline."""
-    return (raw.replace('\\\\', '\x00').replace('\\n', '\n')
-               .replace('\\t', '\t').replace('\\"', '"').replace('\x00', '\\'))
+    Single-pass so `\\\\n` becomes `\\n` (not a newline) and NUL bytes
+    in `raw` are left intact."""
+    return _UNESCAPE_BODY_RE.sub(lambda m: _UNESCAPE_BODY_MAP[m.group(1)], raw)
 
 
 # The invoke dialect: `<invoke name="bash"><parameter name="command">ls
@@ -871,14 +897,14 @@ def _repair_text(raw, primary_key, aliases, depth):
     if not text:
         return {}
     try:
-        return _repair(json.loads(text), primary_key, aliases, depth + 1)
+        return _repair(_loads(text), primary_key, aliases, depth + 1)
     except (ValueError, json.JSONDecodeError):
         pass
     # The gentle readings first; the full repair (trailing commas, single
     # quotes, broken keys: the text-call path's) only when all fail.
     for candidate in _json_candidates(text) + [_repair_json(text)]:
         try:
-            parsed = json.loads(candidate)
+            parsed = _loads(candidate)
         except (ValueError, json.JSONDecodeError):
             continue
         _record("json_repair", "recovered")
@@ -886,7 +912,7 @@ def _repair_text(raw, primary_key, aliases, depth):
     if _BROKEN_JSON_OBJECT_RE.match(text):
         _record("json_repair", "refused")
         return {}
-    return {primary_key: raw} if primary_key else {}
+    return {primary_key: _sanitize_surrogates(raw)} if primary_key else {}
 
 
 def _repair_list(raw, primary_key, aliases, depth):

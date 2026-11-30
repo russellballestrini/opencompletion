@@ -43,6 +43,7 @@ import threading
 import weakref
 from datetime import datetime, timezone
 
+from flask import has_app_context
 from sqlalchemy.exc import IntegrityError
 
 import provenance as P
@@ -114,13 +115,23 @@ def _head(chain):
     return RoomEvent.query.filter_by(chain=chain).order_by(RoomEvent.seq.desc()).first()
 
 
+def _safe_rollback():
+    """Roll back the active session when inside a Flask app context."""
+    if not has_app_context():
+        return
+    try:
+        db.session.rollback()
+    except Exception:  # noqa: BLE001 — evidence, never an outage
+        pass
+
+
 def append(room_id, room_name, kind, **fields):
     """Chain one event into a room's history; its hash, or None when it
     couldn't be (logged). `fields` go into the hashed line as they are."""
     try:
         chain = current_chain(room_id)
     except Exception as e:  # noqa: BLE001 — evidence, never an outage
-        db.session.rollback()
+        _safe_rollback()
         print(f"[WARN] chain: {kind} event for room {room_id} not chained: {e}")
         return None
     if not chain:
@@ -164,10 +175,10 @@ def append(room_id, room_name, kind, **fields):
                 )
                 db.session.commit()
             except IntegrityError:
-                db.session.rollback()  # another writer took this seq: retry
+                _safe_rollback()  # another writer took this seq: retry
                 continue
             except Exception as e:  # noqa: BLE001 — evidence, never an outage
-                db.session.rollback()
+                _safe_rollback()
                 print(f"[WARN] chain: {kind} event for room {room_id} not chained: {e}")
                 return None
             _mirror(chain, line)
@@ -227,7 +238,7 @@ def checkpoint(room_id):
         db.session.commit()
         return mark
     except Exception as e:  # noqa: BLE001
-        db.session.rollback()
+        _safe_rollback()
         print(f"[WARN] chain: no checkpoint for room {room_id}: {e}")
         return None
 

@@ -45,7 +45,7 @@ function closeDrawer() {
 }
 
 document.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && !document.querySelector('dialog[open]')) closeDrawer();
+    if (event.key === 'Escape' && !event.defaultPrevented && !document.querySelector('dialog[open]') && !document.querySelector('.chat-actions-menu')) closeDrawer();
 });
 
 // Unsent drafts (composer.js: draft:home, draft:room:<name>) belong to

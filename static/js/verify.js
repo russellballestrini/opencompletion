@@ -371,13 +371,19 @@ if (typeof document !== 'undefined') {
             list.hidden = !report.results.length;
         };
 
+        let checkSeq = 0;
         const check = async (file) => {
             if (!file) return;
+            const seq = ++checkSeq;
             clear();
             say('Checking ' + file.name + ' in this browser…');
             try {
-                show(await verifyTranscriptText(await file.text()), file.name);
+                const report = await verifyTranscriptText(await file.text());
+                if (seq !== checkSeq) return;
+                clear();
+                show(report, file.name);
             } catch (error) {
+                if (seq !== checkSeq) return;
                 clear();
                 say(error && error.message ? error.message : 'This file could not be read. Try picking it again.', 'error');
             }

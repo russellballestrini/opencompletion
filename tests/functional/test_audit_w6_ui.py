@@ -78,7 +78,7 @@ window.addEventListener('load', () => {
     check(m4.querySelectorAll('.katex').length === 1, 'normal inline math renders once');
     check(m4.querySelector('code').textContent === '$y^2$', 'code keeps literal dollars');
 
-    // 5. Direct restoreMath call skips <code>/<pre> text nodes even if placeholder somehow landed inside
+    // 5. Direct restoreMath call restores raw text (not KaTeX) in <code>/<pre> and attributes
     const direct = restoreMath('<p>mathxabc123n0x</p><pre><code>mathxabc123n0x</code></pre><img alt="mathxabc123n0x">', {
         key: 'mathxabc123',
         found: [{ tex: 'x+1', display: false, whole: '$x+1$' }]
@@ -86,8 +86,9 @@ window.addEventListener('load', () => {
     const tpl = document.createElement('template');
     tpl.innerHTML = direct;
     check(tpl.content.querySelectorAll('p .katex').length === 1, 'direct restoreMath renders in <p>');
-    check(tpl.content.querySelector('pre code').textContent === 'mathxabc123n0x', 'direct restoreMath skips <pre><code>');
-    check(tpl.content.querySelector('img').getAttribute('alt') === 'mathxabc123n0x', 'direct restoreMath leaves img alt untouched');
+    check(tpl.content.querySelector('pre code').textContent === '$x+1$', 'direct restoreMath restores raw text in <pre><code>');
+    check(tpl.content.querySelector('img').getAttribute('alt') === '$x+1$', 'direct restoreMath restores raw text in img alt');
+    check(!tpl.content.querySelector('pre code .katex'), 'no KaTeX inside <pre><code>');
 
     document.body.dataset.probe = problems.length ? 'failed: ' + problems.join('; ') : 'passed';
 });

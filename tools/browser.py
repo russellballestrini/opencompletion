@@ -24,7 +24,7 @@ def register(socketio):
     _socketio = socketio
 
     @socketio.on("tool_result")
-    def on_tool_result(data):
+    def on_tool_result(data=None):
         resolve(request.sid, data)
 
 
@@ -44,8 +44,8 @@ def ask(sid, tool, arguments, timeout):
             {"request_id": request_id, "tool": tool, "arguments": arguments},
             room=sid,
         )
-        return answer.get(timeout=timeout)
-    except gevent.Timeout:
+        with gevent.Timeout(timeout, False):
+            return answer.get()
         return {"error": f"the asker's browser did not answer within {timeout}s"}
     finally:
         _pending.pop(request_id, None)

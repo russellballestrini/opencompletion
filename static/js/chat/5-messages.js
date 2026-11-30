@@ -42,18 +42,41 @@ function restoreMath(html, math) {
     const template = document.createElement("template");
     template.innerHTML = html;
     const re = new RegExp(`${math.key}n(\\d+)x`, "g");
+    const rawRestore = (str) => str.replace(re, (m, idx) => {
+        const span = math.found[Number(idx)];
+        return span ? span.whole : m;
+    });
     const walker = document.createTreeWalker(template.content, NodeFilter.SHOW_TEXT, {
         acceptNode(node) {
-            if (node.parentElement && node.parentElement.closest("pre, code")) {
-                return NodeFilter.FILTER_REJECT;
-            }
             re.lastIndex = 0;
             return re.test(node.nodeValue) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
         }
     });
     const targets = [];
+    const codeTargets = [];
     let current;
-    while ((current = walker.nextNode())) targets.push(current);
+    while ((current = walker.nextNode())) {
+        if (current.parentElement && current.parentElement.closest("pre, code")) {
+            codeTargets.push(current);
+        } else {
+            targets.push(current);
+        }
+    }
+    // Restore raw source text (never KaTeX HTML) for any placeholders that landed
+    // inside indented code blocks or element attributes (href/src/alt/title).
+    for (const node of codeTargets) {
+        node.nodeValue = rawRestore(node.nodeValue);
+    }
+    for (const el of template.content.querySelectorAll("*")) {
+        for (const attr of ["href", "src", "alt", "title"]) {
+            if (!el.hasAttribute(attr)) continue;
+            const val = el.getAttribute(attr);
+            re.lastIndex = 0;
+            if (re.test(val)) {
+                el.setAttribute(attr, rawRestore(val));
+            }
+        }
+    }
     for (const node of targets) {
         const text = node.nodeValue;
         const frag = document.createDocumentFragment();
@@ -72,6 +95,7 @@ function restoreMath(html, math) {
                     const box = document.createElement("template");
                     box.innerHTML = katex.renderToString(span.tex, {
                         displayMode: span.display, throwOnError: false, trust: false, strict: "ignore",
+                        maxSize: 10, maxExpand: 100,
                     });
                     frag.appendChild(box.content);
                 } catch (e) {
@@ -253,6 +277,7 @@ function isNoticeId(id) {
 socket.on("chat_message", (data) => {
     // A stored message has actions & ends the suggestions; a notice neither.
     const stored = Boolean(data.id) && !isNoticeId(data.id);
+    if (stored) trackReconnectMessage(data.id);
     if (stored && deletedMessageIds.has(String(data.id))) return;
     if (stored) clearFollowups();
     // Our server refused what we just sent (over a limit): its words go
@@ -488,6 +513,7 @@ function drawStoredMessage(data) {
 // A stored message put on our page: from history on a join, & when a
 // deleted one is restored.
 function showStoredMessage(data) {
+    trackReconnectMessage(data.id);
     const chat = document.getElementById("chat");
     deletedMessageIds.delete(String(data.id));
     const deletedPlaceholder = document.getElementById("deleted-" + data.id);
@@ -539,13 +565,46 @@ function removeOldestPlaceholder() {
 // our page lost its reply while we were away (it ended before a first
 // chunk reached us), & nothing else would ever take it.
 let joinedJustNow = false;
-socket.on("joined", () => { joinedJustNow = true; });
+let hasJoinedOnce = false;
+let reconnectSnapshot = null;
+
+function trackReconnectMessage(id) {
+    if (reconnectSnapshot && id != null) {
+        reconnectSnapshot.add(String(id));
+    }
+}
+
+function pruneStaleReconnectMessages() {
+    if (!reconnectSnapshot) return;
+    const seen = reconnectSnapshot;
+    reconnectSnapshot = null;
+    document.querySelectorAll('#chat .message-wrapper[id^="message-"]').forEach((el) => {
+        const match = /^message-(\d+)$/.exec(el.id);
+        if (!match) return;
+        if (el.dataset.streaming) return;
+        if (!seen.has(match[1])) {
+            removeMessageElement(match[1]);
+        }
+    });
+}
+
+socket.on("joined", () => {
+    joinedJustNow = true;
+    const hasStoredMessages = Boolean(document.querySelector('#chat .message-wrapper[id^="message-"]'));
+    if (hasJoinedOnce || hasStoredMessages) {
+        reconnectSnapshot = new Set();
+    } else {
+        reconnectSnapshot = null;
+    }
+    hasJoinedOnce = true;
+});
 socket.on("replies_streaming", (data) => {
     if (joinedJustNow && !(data && data.count)) {
         document.querySelectorAll('#chat [id^="message-processing-"]').forEach((el) => el.remove());
     }
     joinedJustNow = false;
 });
+socket.on("room_stats", pruneStaleReconnectMessages);
 
 socket.on("delete_processing_message", (msg_id) => {
     // A reply has ended: its placeholder goes now unless its first chunk
@@ -687,6 +746,7 @@ function streamingWrapper(id) {
 // 19 ms apart), our page fell behind its socket until the connection
 // dropped, & the reply ended short (fox, 2026-11-10).
 socket.on("message_chunk", (data) => {
+    trackReconnectMessage(data.id);
     if (deletedMessageIds.has(String(data.id))) return;
     // Reasoning channel (delta.reasoning_content): its own block above the
     // answer. With Thinking OFF the server already suppresses reasoning at
@@ -927,6 +987,36 @@ function removeMessageElement(messageId) {
     deletedMessageIds.add(String(messageId));
     const messageElement = document.getElementById("message-" + data.message_id);
     if (messageElement) {
+        messageElement.querySelectorAll(".artifact-viewer[data-blob-url]").forEach((viewer) => {
+            URL.revokeObjectURL(viewer.dataset.blobUrl);
+            delete viewer.dataset.blobUrl;
+        });
+        messageElement.querySelectorAll(".tts-download-button").forEach((btn) => {
+            if (btn._downloadUrl) {
+                URL.revokeObjectURL(btn._downloadUrl);
+                btn._downloadUrl = null;
+            }
+        });
+        messageElement.querySelectorAll(".tool-card-say").forEach((btn) => {
+            if (typeof ttsQueue !== "undefined") {
+                ttsQueue = ttsQueue.filter((item) => item.playButton !== btn);
+            }
+            const summaryId = btn.dataset.summaryAudioId;
+            if (summaryId) {
+                const summaryPrefix = summaryId + "-";
+                Object.keys(audioCache).forEach((key) => {
+                    if (key.startsWith(summaryPrefix)) {
+                        if (audioCache[key] && audioCache[key].blobUrl) {
+                            URL.revokeObjectURL(audioCache[key].blobUrl);
+                        }
+                        delete audioCache[key];
+                    }
+                });
+                if (currentQueuedMessageId != null && currentQueuedMessageId == summaryId) {
+                    if (typeof cancelQueuedPlayback === "function") cancelQueuedPlayback();
+                }
+            }
+        });
         messageElement.remove();
     }
 
@@ -935,6 +1025,9 @@ function removeMessageElement(messageId) {
     const cachePrefix = data.message_id + "-";
     Object.keys(audioCache).forEach((key) => {
         if (key.startsWith(cachePrefix)) {
+            if (audioCache[key] && audioCache[key].blobUrl) {
+                URL.revokeObjectURL(audioCache[key].blobUrl);
+            }
             delete audioCache[key];
         }
     });
@@ -984,9 +1077,7 @@ socket.on("followup_suggestions", (data) => {
         chip.textContent = question;
         chip.onclick = () => {
             clearFollowups();
-            const textarea = document.getElementById("message");
-            textarea.value = question;
-            sendMessage();
+            sendQuickMessage(question);
         };
         chips.appendChild(chip);
     });
@@ -1108,7 +1199,12 @@ socket.on("edit_resend_refused", (data) => {
 function forgetCachedAudio(messageId) {
     const cachePrefix = messageId + "-";
     Object.keys(audioCache).forEach((key) => {
-        if (key.startsWith(cachePrefix)) delete audioCache[key];
+        if (key.startsWith(cachePrefix)) {
+            if (audioCache[key] && audioCache[key].blobUrl) {
+                URL.revokeObjectURL(audioCache[key].blobUrl);
+            }
+            delete audioCache[key];
+        }
     });
 }
 
@@ -1163,6 +1259,7 @@ socket.on("message_updated", (data) => {
     if (messageWrapper) {
         // Find the specific element that contains the message content
         const messageContentContainer = messageWrapper.querySelector(".message-content");
+        if (!messageContentContainer) return;
 
         // Recover live .message-tools from the container OR from _savedNodes if
         // this message was in edit mode when the update arrived.
@@ -1187,6 +1284,14 @@ socket.on("message_updated", (data) => {
         // cleanly restore the Edit button and remove Save/Resend controls.
         if (saved || messageWrapper.querySelector(".save-button, .resend-button")) {
             exitEditControls(messageWrapper, data.message_id, messageContentContainer);
+        }
+
+        // Reset the play button so it reads the updated text
+        const playButton = Array.from(messageWrapper.querySelectorAll("button"))
+            .find((btn) => btn.textContent === "Pause" || btn.textContent === "Play");
+        if (playButton) {
+            playButton.textContent = "Play";
+            playButton.onclick = () => speakText(messageContentContainer.dataset.rawMarkdown || data.content, playButton, data.message_id);
         }
 
         // Apply syntax highlighting and other functionalities to code blocks within the message
@@ -1305,15 +1410,18 @@ function saveEditedMessage(messageId, textarea, messageContentContainer) {
     // Edited text needs fresh speech
     forgetCachedAudio(messageId);
 
-    // Reset the edit button & remove Save/Resend controls
+    // Keep edit mode & Cancel open until message_updated arrives so a dropped
+    // or failed save never traps the editor; briefly disable Save to avoid
+    // accidental double-submits, re-enabling on further input or timeout.
     const messageWrapper = messageContentContainer.closest('.message-wrapper');
-    exitEditControls(messageWrapper, messageId, messageContentContainer);
-
-    // Reset the play button to its initial state
-    const playButton = Array.from(messageWrapper.querySelectorAll("button")).find(btn => btn.textContent === 'Pause' || btn.textContent === 'Play');
-    if (playButton) {
-        playButton.textContent = 'Play';
-        playButton.onclick = () => speakText(messageContentContainer.dataset.rawMarkdown || updatedMarkdown, playButton, messageId);
+    const saveButton = messageWrapper && messageWrapper.querySelector('.save-button');
+    if (saveButton) {
+        saveButton.disabled = true;
+        const reenable = () => {
+            if (saveButton.isConnected) saveButton.disabled = false;
+        };
+        textarea.addEventListener('input', reenable, { once: true });
+        setTimeout(reenable, 5000);
     }
 }
 

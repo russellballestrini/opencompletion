@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import yaml
 import functools
 import threading
@@ -395,10 +396,10 @@ def handle_activity_response(room_name, user_response, username, model="MODEL_0"
         if not activity_state:
             return
 
-        # Load the activity content
-        activity_content = get_activity_content(activity_state.s3_file_path)
-
         try:
+            # Load the activity content
+            activity_content = get_activity_content(activity_state.s3_file_path)
+
             # Default to MODEL_0 (Hermes) - fast, accurate, & always available
             activity_engine.answer(
                 activity_content,
@@ -413,6 +414,11 @@ def handle_activity_response(room_name, user_response, username, model="MODEL_0"
             # Our log gets what broke; a room never reads a traceback or a
             # vendor's error text.
             traceback.print_exc()
+            try:
+                if db is not None:
+                    db.session.rollback()
+            except Exception:  # noqa: BLE001 — best-effort session cleanup
+                pass
             socketio.emit(
                 "chat_message",
                 {
@@ -880,6 +886,21 @@ def generate_ai_feedback(
         return MODEL_FAILED
 
 
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_MAX_LANGUAGE_LEN = 40
+
+
+def _sanitize_language(lang):
+    """Normalize a user-supplied language name before placing it in a system
+    prompt: default non-strings/blanks to 'English', strip control and newline
+    characters, collapse whitespace, and cap length."""
+    if not isinstance(lang, str):
+        return "English"
+    cleaned = _CONTROL_CHARS_RE.sub(" ", lang)
+    cleaned = " ".join(cleaned.split())[:_MAX_LANGUAGE_LEN].strip()
+    return cleaned or "English"
+
+
 def provide_feedback(
     transition,
     category,
@@ -894,7 +915,11 @@ def provide_feedback(
 ):
     feedback = ""
     if "ai_feedback" in transition:
-        tokens_for_ai += f" You must provide the feedback in the user's language: {user_language}. {transition['ai_feedback'].get('tokens_for_ai', '')}."
+        safe_language = _sanitize_language(user_language)
+        tokens_for_ai += (
+            f" You must provide the feedback in the user's language: {safe_language}."
+            f" {transition['ai_feedback'].get('tokens_for_ai', '')}."
+        )
         ai_feedback = generate_ai_feedback(
             category,
             question,
@@ -1007,8 +1032,9 @@ def _feedback_prompt_tokens(prompt, transition, user_language, legacy_tokens_for
         tokens_for_ai = legacy_tokens_for_ai + " " + tokens_for_ai
 
     # Add language instruction
+    safe_language = _sanitize_language(user_language)
     tokens_for_ai += (
-        f" You must provide the feedback in the user's language: {user_language}."
+        f" You must provide the feedback in the user's language: {safe_language}."
     )
 
     # Add transition-specific machine learning feedback if present
@@ -1050,8 +1076,9 @@ def _debug_battleship_prompt(prompt, prompt_name, prompt_metadata):
 
 
 def translate_text(text, target_language, model="MODEL_0"):
+    safe_language = _sanitize_language(target_language)
     # Guard clause for default language
-    if "english" in target_language.lower().split():
+    if re.search(r"\benglish\b", safe_language, re.I):
         return text
 
     # Use provided model or fall back to default
@@ -1062,7 +1089,7 @@ def translate_text(text, target_language, model="MODEL_0"):
     messages = [
         {
             "role": "system",
-            "content": f"Translate the following text to {target_language}. DO NOT add anything else extra to your translation. It should be as close to word for word the dame but translated. Don't start with 'Set_language:' DO NOT try to solve math questions, translate the text around it and use mathmatical notation like normal.",
+            "content": f"Translate the following text to {safe_language}. DO NOT add anything else extra to your translation. It should be as close to word for word the dame but translated. Don't start with 'Set_language:' DO NOT try to solve math questions, translate the text around it and use mathmatical notation like normal.",
         },
         {
             "role": "user",

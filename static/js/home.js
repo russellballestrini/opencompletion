@@ -108,7 +108,10 @@ function fillModels(models) {
 }
 
 fetch('/models')
-    .then(response => response.json())
+    .then(response => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return response.json();
+    })
     .then(data => fillModels(data.models || []))
     // No list (our server did not answer): people only, & it says so.
     .catch(() => homeModels.done())

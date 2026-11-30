@@ -29,6 +29,7 @@ import json
 import os
 import random
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -205,21 +206,26 @@ def run(
 ):
     modes = list(modes or MODES)
     games, solos = schedule(modes, games_per_pair, seed)
+    started_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     t0 = time.monotonic()
     done = [0]
+    done_lock = threading.Lock()
+    total = len(games) + len(solos)
 
     def _game(spec):
         row = play_game(chat=chat, use_classifier=use_classifier, **spec)
-        done[0] += 1
-        if progress:
-            progress(done[0], len(games) + len(solos), row)
+        with done_lock:
+            done[0] += 1
+            if progress:
+                progress(done[0], total, row)
         return row
 
     def _solo(spec):
         row = solo_clear(chat=chat, use_classifier=use_classifier, **spec)
-        done[0] += 1
-        if progress:
-            progress(done[0], len(games) + len(solos), row)
+        with done_lock:
+            done[0] += 1
+            if progress:
+                progress(done[0], total, row)
         return row
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -238,7 +244,7 @@ def run(
             "jev_weight": jev_hunter.JEV_WEIGHT,
             "jev_candidates": jev_hunter.CANDIDATES,
             "seconds": round(time.monotonic() - t0, 1),
-            "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t0 - 0)),
+            "started_utc": started_utc,
         },
         "games": game_rows,
         "solo": solo_rows,

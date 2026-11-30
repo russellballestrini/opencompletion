@@ -18,9 +18,15 @@ for our startup log (names & revisions only, never a database password).
 OPENCOMPLETION_AUTO_MIGRATE=off skips all of it.
 """
 
+from contextlib import contextmanager
 import os
 import sqlite3
 import time
+
+try:
+    import fcntl
+except ImportError:  # non-POSIX (Windows)
+    fcntl = None
 
 # What bring_up_to_date did in this process, for /version: {"state",
 # "revision"}, empty when it never ran (our app was started some way that
@@ -85,15 +91,43 @@ def _reserve_backup_path(path, label):
     raise FileExistsError(f"could not reserve backup path for {path}")
 
 
-def backup_sqlite(db, label):
-    """Copy a SQLite file database beside itself before it changes; the
-    copy's path, or None for a database that is not a file (in memory,
-    another engine: its own backups are its keeper's)."""
+def _sqlite_path(db):
+    """Absolute file path for a file-backed SQLite engine, else None."""
     url = db.engine.url
     path = url.database
     if not url.drivername.startswith("sqlite") or not path or path == ":memory:":
         return None
-    if not os.path.isfile(path):
+    return os.path.abspath(path)
+
+
+@contextmanager
+def _migration_lock(db):
+    """Serialize bring_up_to_date across processes on a file-backed SQLite DB."""
+    path = _sqlite_path(db)
+    if fcntl is None or not path:
+        yield
+        return
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    lock_path = f"{path}.migrate.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def backup_sqlite(db, label):
+    """Copy a SQLite file database beside itself before it changes; the
+    copy's path, or None for a database that is not a file (in memory,
+    another engine: its own backups are its keeper's)."""
+    path = _sqlite_path(db)
+    if not path or not os.path.isfile(path):
         return None
     copy = _reserve_backup_path(path, label)
     # sqlite's own backup: a consistent copy even in WAL mode, mid-write.
@@ -132,54 +166,58 @@ def bring_up_to_date(app):
     with app.app_context():
         script = _script(app)
         head = script.get_current_head()
-        tables = set(inspect(db.engine).get_table_names()) - {"alembic_version"}
-        current = _stamp(db)
+        with _migration_lock(db):
+            db.session.remove()
+            tables = set(inspect(db.engine).get_table_names()) - {"alembic_version"}
+            current = _stamp(db)
 
-        if not tables:
-            db.create_all()
-            stamp(revision="head")
+            if not tables:
+                db.create_all()
+                stamp(revision="head")
+                return _did(
+                    "new", head, f"Database migrations: new database created at {head}"
+                )
+
+            if current is None:
+                # An old `make init-db` made these tables: which migration
+                # they match is a person's call (README, "Upgrading").
+                return _did(
+                    "unstamped",
+                    None,
+                    "[WARN] Database migrations: tables but no migration stamp, so "
+                    "nothing was migrated. Stamp the revision its schema matches "
+                    "(README: Upgrading an existing database), then restart",
+                )
+
+            if current == head:
+                return _did(
+                    "current", head, f"Database migrations: up to date at {head}"
+                )
+
+            try:
+                script.get_revision(current)
+            except Exception:  # alembic's own error types vary by version
+                return _did(
+                    "unknown",
+                    current,
+                    f"[WARN] Database migrations: stamped {current}, which this "
+                    f"code does not know (our newest is {head}); nothing was "
+                    "changed. A database newer than its code?",
+                )
+
+            copy = backup_sqlite(db, current)
+            db.session.remove()
+            db.engine.dispose()
+            upgrade()
+            now = _stamp(db)
+            if now != head:
+                raise RuntimeError(
+                    f"database migration stopped at {now}, short of {head}"
+                    + (f"; a copy from before is at {copy}" if copy else "")
+                )
             return _did(
-                "new", head, f"Database migrations: new database created at {head}"
+                "migrated",
+                head,
+                f"Database migrations: {current} -> {head}"
+                + (f" (a copy from before: {copy})" if copy else ""),
             )
-
-        if current is None:
-            # An old `make init-db` made these tables: which migration
-            # they match is a person's call (README, "Upgrading").
-            return _did(
-                "unstamped",
-                None,
-                "[WARN] Database migrations: tables but no migration stamp, so "
-                "nothing was migrated. Stamp the revision its schema matches "
-                "(README: Upgrading an existing database), then restart",
-            )
-
-        if current == head:
-            return _did("current", head, f"Database migrations: up to date at {head}")
-
-        try:
-            script.get_revision(current)
-        except Exception:  # alembic's own error types vary by version
-            return _did(
-                "unknown",
-                current,
-                f"[WARN] Database migrations: stamped {current}, which this "
-                f"code does not know (our newest is {head}); nothing was "
-                "changed. A database newer than its code?",
-            )
-
-        copy = backup_sqlite(db, current)
-        db.session.remove()
-        db.engine.dispose()
-        upgrade()
-        now = _stamp(db)
-        if now != head:
-            raise RuntimeError(
-                f"database migration stopped at {now}, short of {head}"
-                + (f"; a copy from before is at {copy}" if copy else "")
-            )
-        return _did(
-            "migrated",
-            head,
-            f"Database migrations: {current} -> {head}"
-            + (f" (a copy from before: {copy})" if copy else ""),
-        )

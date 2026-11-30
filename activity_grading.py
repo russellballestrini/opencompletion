@@ -226,8 +226,8 @@ def grade_choice(step, response):
     right = step.get("mc_correct", buckets[0])
     wrong = mc_wrong_bucket(step)
     answer = step.get("answer")
-    key = {str(a) for a in (answer if isinstance(answer, list) else [answer])}
-    picked = chosen_ids(step, response)
+    key = {str(a).lower() for a in (answer if isinstance(answer, list) else [answer])}
+    picked = {c.lower() for c in chosen_ids(step, response)}
     mode = answer_mode(step)
     if mode == "all":
         ok = picked == key
