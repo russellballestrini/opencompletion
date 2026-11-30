@@ -4460,8 +4460,30 @@ button.sidebar-more {
     border-radius: var(--radius-md);
 }
 
-.composer.is-comparing .composer-pick-model {
-    opacity: 0.5;
+.composer-pick-model[data-compare-extra]::after {
+    content: attr(data-compare-extra);
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background-color: var(--button-primary);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.4;
+    flex-shrink: 0;
+}
+
+.compare-model-none {
+    border-style: dashed;
+}
+
+.compare-model-none[aria-pressed="true"],
+.compare-model-none.is-selected {
+    border-style: solid;
+    background-color: var(--text-secondary);
+    border-color: var(--text-secondary);
+    color: #fff;
 }
 
 .compare-models-head {

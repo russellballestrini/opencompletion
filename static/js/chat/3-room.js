@@ -108,6 +108,9 @@ document.addEventListener('DOMContentLoaded', (event) => {
         const validOptions = Array.from(modelSelectDesktop.options).map(o => o.value);
         const modelToSelect = validOptions.includes(storedModel) ? storedModel : "None";
         modelSelectDesktop.value = modelToSelect;
+        if (compareModels.length === 0 && modelToSelect !== "None") {
+            compareModels = [modelToSelect];
+        }
         renderCompareBar();
     }
 
@@ -176,8 +179,43 @@ document.addEventListener('DOMContentLoaded', (event) => {
     // here or call syncDropdownsAndQueryString() - that would overwrite localStorage
     // with empty values before the dropdowns are populated.
 
-    // Persist model & voice choices
-    modelSelectDesktop.addEventListener("change", syncDropdownsAndQueryString);
+    // Persist model & voice choices. Clicking or pressing Space/Enter/Arrow on
+    // #model-select opens the unified Models chooser (pick 0–3 models, with
+    // live filtering); programmatic/assistive `change` events stay in sync.
+    modelSelectDesktop.addEventListener("change", () => {
+        const val = modelSelectDesktop.value;
+        compareModels = val && val !== "None" ? [val] : [];
+        syncDropdownsAndQueryString();
+        renderCompareBar();
+    });
+    modelSelectDesktop.addEventListener("mousedown", (event) => {
+        if (event.button !== 0 || modelSelectDesktop.disabled) return;
+        event.preventDefault();
+        toggleComparePicker();
+    });
+    modelSelectDesktop.addEventListener("keydown", (event) => {
+        if (modelSelectDesktop.disabled) return;
+        if (event.key === " " || event.key === "Enter" || event.key === "ArrowDown" || event.key === "ArrowUp") {
+            event.preventDefault();
+            toggleComparePicker();
+        } else if (event.key === "Escape" && comparePickerOpen) {
+            event.preventDefault();
+            closeComparePicker();
+        }
+    });
+    const messageInput = document.getElementById("message");
+    if (messageInput) {
+        messageInput.addEventListener("focus", () => {
+            if (comparePickerOpen) closeComparePicker();
+        });
+    }
+    document.addEventListener("mousedown", (event) => {
+        if (!comparePickerOpen) return;
+        const form = document.getElementById("message-form");
+        if (form && !form.contains(event.target)) {
+            closeComparePicker();
+        }
+    });
     voiceSelectDesktop.addEventListener("change", syncDropdownsAndQueryString);
 });
 
@@ -445,6 +483,7 @@ async function sendMessage() {
             payload.models = compareModels.slice(0, 3);
             payload.model = payload.models[0];
         }
+        if (comparePickerOpen) closeComparePicker();
         socket.emit("chat_message", payload);
         chatDraft.clear();
         messageTextarea.value = "";
@@ -660,7 +699,7 @@ function enableDownloadButton(messageId, playButton, audioSource, voice) {
 }
 
 // =========================================================================
-// Multi-Model Compare: pick up to 3 models to answer the same prompt
+// Unified Model Chooser: pick 0 (people only), 1, or 2-3 models to compare
 // =========================================================================
 
 let compareFilterText = '';
@@ -673,27 +712,40 @@ function availableCompareModels() {
         .map((opt) => opt.value);
 }
 
-function updateCompareButtonDisplay() {
-    const btn = document.getElementById('compare-btn');
-    if (!btn) return;
-    const active = compareModels.length >= 2;
-    btn.dataset.on = String(active || comparePickerOpen);
-    if (active && comparePickerOpen) {
-        btn.textContent = `Done comparing (${compareModels.length})`;
-    } else if (active) {
-        btn.textContent = `Comparing ${compareModels.length} models`;
-    } else if (comparePickerOpen) {
-        btn.textContent = 'Close compare';
-    } else {
-        btn.textContent = 'Compare models';
+function syncModelSelectFromSelection(persist) {
+    const select = document.getElementById('model-select');
+    if (!select) return;
+    const desired = compareModels.length > 0 ? compareModels[0] : 'None';
+    if (!select.disabled) {
+        const hasOption = Array.from(select.options).some((opt) => opt.value === desired);
+        if (hasOption && select.value !== desired) {
+            select.value = desired;
+        }
+        if (persist) {
+            storeValue('selectedModel', select.value);
+        }
     }
+    select.setAttribute('aria-expanded', String(comparePickerOpen));
+    const pick = select.closest('.composer-pick-model');
+    if (pick) {
+        if (compareModels.length >= 2) {
+            pick.dataset.compareExtra = `+${compareModels.length - 1}`;
+        } else {
+            delete pick.dataset.compareExtra;
+        }
+    }
+}
+
+function updateCompareButtonDisplay() {
+    syncModelSelectFromSelection(false);
 }
 
 function closeComparePicker(clearSelection) {
     comparePickerOpen = false;
     compareFilterText = '';
-    if (clearSelection || compareModels.length < 2) {
+    if (clearSelection) {
         compareModels = [];
+        syncModelSelectFromSelection(true);
     }
     renderCompareBar();
 }
@@ -701,7 +753,15 @@ function closeComparePicker(clearSelection) {
 function stopCompareMode() {
     comparePickerOpen = false;
     compareFilterText = '';
+    // Keep the primary model so exiting compare returns cleanly to single-model chat.
+    compareModels = compareModels.length > 0 ? [compareModels[0]] : [];
+    syncModelSelectFromSelection(true);
+    renderCompareBar();
+}
+
+function setPeopleOnly() {
     compareModels = [];
+    syncModelSelectFromSelection(true);
     renderCompareBar();
 }
 
@@ -717,15 +777,13 @@ function buildSelectedChip(modelId) {
     const removeBtn = document.createElement('button');
     removeBtn.type = 'button';
     removeBtn.className = 'compare-selected-remove';
-    removeBtn.setAttribute('aria-label', `Remove ${modelId} from compare`);
+    removeBtn.setAttribute('aria-label', `Remove ${modelId}`);
     removeBtn.title = `Remove ${modelId}`;
     removeBtn.textContent = '×';
     removeBtn.addEventListener('click', () => {
         const idx = compareModels.indexOf(modelId);
         if (idx >= 0) compareModels.splice(idx, 1);
-        if (!comparePickerOpen && compareModels.length < 2) {
-            compareModels = [];
-        }
+        syncModelSelectFromSelection(true);
         renderCompareBar();
     });
     chip.appendChild(removeBtn);
@@ -746,7 +804,32 @@ function renderComparePills(listEl, available) {
         ? available.filter((id) => id.toLowerCase().includes(query))
         : available;
 
-    if (filtered.length === 0) {
+    // Include "People only" first when no filter hides it.
+    if (!query || 'people only no model none'.includes(query)) {
+        const noneSelected = compareModels.length === 0;
+        const nonePill = document.createElement('button');
+        nonePill.type = 'button';
+        nonePill.className = noneSelected
+            ? 'compare-model-pill compare-model-none is-selected'
+            : 'compare-model-pill compare-model-none';
+        nonePill.setAttribute('aria-pressed', String(noneSelected));
+        if (noneSelected) {
+            const check = document.createElement('span');
+            check.className = 'compare-pill-check';
+            check.setAttribute('aria-hidden', 'true');
+            check.textContent = '✓';
+            nonePill.appendChild(check);
+        }
+        const noneLabel = document.createElement('span');
+        noneLabel.textContent = 'People only';
+        nonePill.appendChild(noneLabel);
+        nonePill.addEventListener('click', () => {
+            setPeopleOnly();
+        });
+        listEl.appendChild(nonePill);
+    }
+
+    if (filtered.length === 0 && query) {
         const empty = document.createElement('span');
         empty.className = 'form-hint';
         empty.textContent = `No models match "${compareFilterText.trim()}".`;
@@ -775,11 +858,12 @@ function renderComparePills(listEl, available) {
             if (idx >= 0) {
                 compareModels.splice(idx, 1);
             } else if (compareModels.length >= 3) {
-                toast('Compare up to 3 models at a time.');
+                toast('Pick up to 3 models at a time.');
                 return;
             } else {
                 compareModels.push(modelId);
             }
+            syncModelSelectFromSelection(true);
             renderCompareBar();
         });
         listEl.appendChild(pill);
@@ -794,15 +878,13 @@ function renderCompareBar() {
         compareModels = compareModels.filter((m) => available.includes(m)).slice(0, 3);
     }
 
-    const form = document.getElementById('message-form');
-    if (form) form.classList.toggle('is-comparing', compareModels.length >= 2);
+    syncModelSelectFromSelection(false);
 
-    // Collapsed + fewer than 2 selected: hide compare bar entirely.
+    // Collapsed + 0 or 1 model: composer's #model-select already shows it cleanly.
     if (!comparePickerOpen && compareModels.length < 2) {
         bar.hidden = true;
         bar.className = 'compare-models-bar';
         bar.textContent = '';
-        updateCompareButtonDisplay();
         return;
     }
 
@@ -827,7 +909,7 @@ function renderCompareBar() {
         editBtn.type = 'button';
         editBtn.className = 'compare-bar-action';
         editBtn.textContent = 'Edit';
-        editBtn.title = 'Choose different models to compare';
+        editBtn.title = 'Choose models';
         editBtn.addEventListener('click', () => {
             comparePickerOpen = true;
             renderCompareBar();
@@ -838,7 +920,7 @@ function renderCompareBar() {
         stopBtn.type = 'button';
         stopBtn.className = 'compare-bar-action compare-bar-stop';
         stopBtn.textContent = 'Stop';
-        stopBtn.title = 'Stop comparing and return to single-model replies';
+        stopBtn.title = `Stop comparing (keep ${compareModels[0]})`;
         stopBtn.setAttribute('aria-label', 'Stop comparing models');
         stopBtn.addEventListener('click', stopCompareMode);
         actions.appendChild(stopBtn);
@@ -851,12 +933,11 @@ function renderCompareBar() {
         compareModels.forEach((m) => chips.appendChild(buildSelectedChip(m)));
         bar.appendChild(chips);
 
-        updateCompareButtonDisplay();
         keepNewestInView();
         return;
     }
 
-    // Expanded chooser panel.
+    // Expanded unified Models chooser panel.
     const filterHadFocus = document.activeElement && document.activeElement.id === 'compare-filter-input';
     const filterSelStart = filterHadFocus ? document.activeElement.selectionStart : null;
     const filterSelEnd = filterHadFocus ? document.activeElement.selectionEnd : null;
@@ -870,33 +951,33 @@ function renderCompareBar() {
 
     const label = document.createElement('span');
     label.className = 'compare-models-label';
-    label.textContent = compareModels.length >= 2
-        ? `Compare ready (${compareModels.length}/3)`
-        : `Compare models (${compareModels.length}/3) — pick 2 or 3`;
+    if (compareModels.length === 0) {
+        label.textContent = 'Models · People only (pick 1–3)';
+    } else if (compareModels.length === 1) {
+        label.textContent = 'Models · 1 selected (add up to 2 to compare)';
+    } else {
+        label.textContent = `Models · Comparing ${compareModels.length}/3`;
+    }
     head.appendChild(label);
 
     const headActions = document.createElement('div');
     headActions.className = 'compare-head-actions';
 
-    if (compareModels.length > 0) {
-        const clearBtn = document.createElement('button');
-        clearBtn.type = 'button';
-        clearBtn.className = 'compare-bar-action compare-bar-stop';
-        clearBtn.textContent = 'Clear';
-        clearBtn.title = 'Clear selected models and stop comparing';
-        clearBtn.addEventListener('click', stopCompareMode);
-        headActions.appendChild(clearBtn);
+    if (compareModels.length >= 2) {
+        const singleBtn = document.createElement('button');
+        singleBtn.type = 'button';
+        singleBtn.className = 'compare-bar-action compare-bar-stop';
+        singleBtn.textContent = 'Clear';
+        singleBtn.title = 'Clear selection (people only)';
+        singleBtn.addEventListener('click', setPeopleOnly);
+        headActions.appendChild(singleBtn);
     }
 
     const doneBtn = document.createElement('button');
     doneBtn.type = 'button';
-    doneBtn.className = compareModels.length >= 2
-        ? 'compare-bar-action compare-bar-done'
-        : 'compare-bar-action';
-    doneBtn.textContent = compareModels.length >= 2 ? 'Done' : 'Close';
-    doneBtn.title = compareModels.length >= 2
-        ? 'Hide model chooser and keep comparing selected models'
-        : 'Close model chooser';
+    doneBtn.className = 'compare-bar-action compare-bar-done';
+    doneBtn.textContent = 'Done';
+    doneBtn.title = 'Close model chooser and keep current selection';
     doneBtn.addEventListener('click', () => closeComparePicker(false));
     headActions.appendChild(doneBtn);
 
@@ -906,7 +987,7 @@ function renderCompareBar() {
     const list = document.createElement('div');
     list.className = 'compare-models-list';
     list.setAttribute('role', 'group');
-    list.setAttribute('aria-label', 'Models to compare');
+    list.setAttribute('aria-label', 'Choose 1 to 3 models');
 
     // Keep selected models pinned first so they stay visible while picking.
     const orderedAvailable = available.slice().sort((a, b) => {
@@ -924,7 +1005,7 @@ function renderCompareBar() {
         filterInput.id = 'compare-filter-input';
         filterInput.className = 'compare-filter-input';
         filterInput.placeholder = `Filter ${available.length} models…`;
-        filterInput.setAttribute('aria-label', 'Filter models to compare');
+        filterInput.setAttribute('aria-label', 'Filter models');
         filterInput.value = compareFilterText;
         filterInput.addEventListener('input', () => {
             compareFilterText = filterInput.value;
@@ -949,29 +1030,36 @@ function renderCompareBar() {
 
     renderComparePills(list, orderedAvailable);
     bar.appendChild(list);
-    updateCompareButtonDisplay();
     keepNewestInView();
+}
+
+function openModelChooser() {
+    if (!comparePickerOpen) {
+        comparePickerOpen = true;
+        if (compareModels.length === 0) {
+            const current = document.getElementById('model-select')?.value;
+            if (current && current !== 'None' && availableCompareModels().includes(current)) {
+                compareModels = [current];
+            }
+        }
+        renderCompareBar();
+    }
+    if (window.innerWidth <= 768 && typeof closeDrawer === 'function') {
+        closeDrawer();
+    }
+    const filter = document.getElementById('compare-filter-input');
+    if (filter) filter.focus();
 }
 
 function toggleComparePicker() {
     if (comparePickerOpen) {
-        // Collapsing preserves a valid 2-3 model compare selection.
         closeComparePicker(false);
         return;
     }
-    comparePickerOpen = true;
-    if (compareModels.length === 0) {
-        const current = document.getElementById('model-select')?.value;
-        if (current && current !== 'None' && availableCompareModels().includes(current)) {
-            compareModels = [current];
-        }
-    }
-    renderCompareBar();
-    if (window.innerWidth <= 768 && typeof closeDrawer === 'function') {
-        closeDrawer();
-    }
+    openModelChooser();
 }
 
+window.openModelChooser = openModelChooser;
 window.toggleComparePicker = toggleComparePicker;
 window.closeComparePicker = closeComparePicker;
 window.stopCompareMode = stopCompareMode;
