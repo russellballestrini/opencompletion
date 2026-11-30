@@ -282,15 +282,19 @@ function addAskAnotherButton(buttonContainer, messageId, currentModel) {
 function addPermalinkButton(buttonContainer, messageId) {
     const linkButton = document.createElement("button");
     linkButton.type = "button";
-    linkButton.textContent = "#";
+    linkButton.textContent = "Link";
     linkButton.className = "permalink-button";
-    linkButton.title = "Copy link to this message";
-    linkButton.setAttribute("aria-label", "Copy link to this message");
+    linkButton.title = "Copy permalink to this message";
+    linkButton.setAttribute("aria-label", "Copy permalink to this message");
     linkButton.addEventListener("click", () => {
         const url = `${window.location.origin}/chat/${encodeURIComponent(room_name)}#msg-${messageId}`;
         if (navigator.clipboard && navigator.clipboard.writeText) {
             navigator.clipboard.writeText(url).then(() => {
                 toast("Message link copied");
+                linkButton.textContent = "Copied!";
+                setTimeout(() => {
+                    if (linkButton.isConnected) linkButton.textContent = "Link";
+                }, 1800);
             }).catch(() => {
                 toast("Could not copy message link.", { error: true });
             });

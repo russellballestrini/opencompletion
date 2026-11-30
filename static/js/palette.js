@@ -173,10 +173,15 @@
                     keywords: 'publish public link snapshot',
                     run: () => {
                         if (typeof h.openShareLink === 'function') return h.openShareLink();
+                        if (typeof window !== 'undefined' && typeof window.openSharePanel === 'function') {
+                            return window.openSharePanel();
+                        }
                         if (typeof window !== 'undefined' && typeof window.openShareDialog === 'function') {
                             return window.openShareDialog();
                         }
                         openChatControlsIfMobile();
+                        const details = document.getElementById('room-share-details');
+                        if (details) details.open = true;
                         const section = document.getElementById('room-share-section') || document.querySelector('.room-share-section');
                         if (section && typeof section.scrollIntoView === 'function') {
                             section.scrollIntoView({behavior: 'smooth', block: 'center'});
