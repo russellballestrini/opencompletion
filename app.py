@@ -555,6 +555,11 @@ CONTEXT_WINDOWS = {}
 _model_map_refreshed_at = 0.0
 _model_map_refresh = None
 _model_map_building = None
+MODEL_POLL_INTERVAL = _env_int(
+    "OPENCOMPLETION_MODEL_POLL_INTERVAL", ENDPOINT_HEALTH_TTL
+)
+_model_map_poller = None
+_model_map_poller_stop = None
 
 
 def initialize_model_map():
@@ -1182,6 +1187,43 @@ def refresh_stale_model_map():
         and (_model_map_refresh is None or _model_map_refresh.ready())
     ):
         _model_map_refresh = gevent.spawn(refresh_model_map)
+
+
+def _model_map_poll_loop(interval, stop_event):
+    """Periodically poll /v1/models on every endpoint to add new models and
+    remove deleted ones without restarting the server."""
+    while not stop_event.wait(timeout=interval):
+        if _model_map_refresh is None or _model_map_refresh.ready():
+            refresh_model_map()
+
+
+def start_model_map_poller(interval=None):
+    """Start the periodic background /v1/models poller greenlet (idempotent).
+    Set interval <= 0 (or OPENCOMPLETION_MODEL_POLL_INTERVAL=0) to disable."""
+    global _model_map_poller, _model_map_poller_stop
+    poll_interval = MODEL_POLL_INTERVAL if interval is None else interval
+    if poll_interval <= 0:
+        return None
+    if _model_map_poller is not None and not _model_map_poller.ready():
+        return _model_map_poller
+    from gevent.event import Event
+
+    _model_map_poller_stop = Event()
+    _model_map_poller = gevent.spawn(
+        _model_map_poll_loop, poll_interval, _model_map_poller_stop
+    )
+    return _model_map_poller
+
+
+def stop_model_map_poller():
+    """Stop the periodic background /v1/models poller greenlet if running."""
+    global _model_map_poller, _model_map_poller_stop
+    if _model_map_poller_stop is not None:
+        _model_map_poller_stop.set()
+    if _model_map_poller is not None and not _model_map_poller.ready():
+        _model_map_poller.join(timeout=2)
+    _model_map_poller = None
+    _model_map_poller_stop = None
 
 
 def model_map_status():
