@@ -1,3 +1,4 @@
+from collections import Counter
 #!/usr/bin/env python3
 """
 Async Web Fetcher for Discord Bot
@@ -3746,11 +3747,17 @@ class AsyncWebFetcher:
             keyword_matches = 0
             keyword_density = 0.0
 
+            # MOAD-0001 fix: single-pass multi-keyword regex scan O(|text|) instead of O(K * |text|)
+            _kw_pat = re.compile("|".join(re.escape(k) for k in sorted(set(valid_keywords), key=len, reverse=True))) if valid_keywords else None
+            _text_counts = Counter(_kw_pat.findall(text_lower)) if _kw_pat else Counter()
+            _title_counts = Counter(_kw_pat.findall(title_lower)) if _kw_pat else Counter()
+            _uri_counts = Counter(_kw_pat.findall(uri_lower)) if _kw_pat else Counter()
+
             for keyword_lower in valid_keywords:
                 # Count occurrences in different sections with different weights
-                text_count = text_lower.count(keyword_lower)
-                title_count = title_lower.count(keyword_lower)
-                uri_count = uri_lower.count(keyword_lower)
+                text_count = _text_counts[keyword_lower]
+                title_count = _title_counts[keyword_lower]
+                uri_count = _uri_counts[keyword_lower]
 
                 if text_count > 0:
                     keyword_matches += 1
