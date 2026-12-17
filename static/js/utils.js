@@ -136,12 +136,19 @@ function fillGuestChats(current) {
     const list = document.getElementById('your-chats');
     if (!list || list.dataset.signedIn === 'true') return;
     const chats = recentChats();
-    const publicRows = [...document.querySelectorAll('#public-chats li[data-room-name]')];
+    const publicRowsByName = new Map();
+    for (const r of document.querySelectorAll('#public-chats li[data-room-name]')) {
+        const key = r.dataset.roomName;
+        let bucket = publicRowsByName.get(key);
+        if (!bucket) { bucket = []; publicRowsByName.set(key, bucket); }
+        bucket.push(r);
+    }
     chats.forEach(chat => {
         // What a guest may do with a room: rename one anyone may rename,
         // archive or delete one this browser made. Our server's own row
         // for it, when this page has one, knows best.
-        const row = publicRows.find(r => r.dataset.roomName === chat.name);
+        const matchingRows = publicRowsByName.get(chat.name) || [];
+        const row = matchingRows[0];
         const item = chatListItem({
             name: chat.name,
             title: (row && row.dataset.roomTitle) || chat.title,
@@ -151,7 +158,7 @@ function fillGuestChats(current) {
         });
         if (chat.name === current) item.querySelector('a').setAttribute('aria-current', 'page');
         list.appendChild(item);
-        publicRows.filter(row => row.dataset.roomName === chat.name).forEach(row => row.remove());
+        matchingRows.forEach(r => r.remove());
     });
     document.getElementById('your-chats-empty').hidden = chats.length > 0;
 }
